@@ -251,7 +251,7 @@ async fn handle_next(
         if let Err(e) = apply_wallpaper(state, &path, detected_mode).await {
             return Response::error(
                 ErrorCode::EngineError,
-                format!("Failed to apply wallpaper: {}", e),
+                format!("Failed to apply wallpaper {:?}: {}", path, e),
             );
         }
 
@@ -301,7 +301,7 @@ async fn handle_next(
     if let Err(e) = apply_wallpaper(state, &path, mode).await {
         return Response::error(
             ErrorCode::EngineError,
-            format!("Failed to apply wallpaper: {}", e),
+            format!("Failed to apply wallpaper {:?}: {}", path, e),
         );
     }
 
@@ -350,7 +350,7 @@ async fn handle_prev(
     if let Err(e) = apply_wallpaper(state, &path, detected_mode).await {
         return Response::error(
             ErrorCode::EngineError,
-            format!("Failed to apply wallpaper: {}", e),
+            format!("Failed to apply wallpaper {:?}: {}", path, e),
         );
     }
 
@@ -399,7 +399,7 @@ async fn handle_set_wallpaper(
     if let Err(e) = apply_wallpaper(state, &path, mode).await {
         return Response::error(
             ErrorCode::EngineError,
-            format!("Failed to apply wallpaper: {}", e),
+            format!("Failed to apply wallpaper {:?}: {}", path, e),
         );
     }
 
@@ -505,7 +505,7 @@ async fn handle_set_mode_with_trigger(
         // apply 失败 → 不提交模式，保持 old_mode
         return Response::error(
             ErrorCode::EngineError,
-            format!("Failed to apply wallpaper: {}", e),
+            format!("Failed to apply wallpaper {:?}: {}", path, e),
         );
     }
 
@@ -970,7 +970,11 @@ async fn handle_shutdown(state: &Arc<SharedState>, _event_bus: &EventBus) -> Res
 }
 
 async fn apply_wallpaper(state: &SharedState, path: &Path, mode: WallMode) -> anyhow::Result<()> {
-    crate::backend::apply(state, path, mode).await
+    crate::backend::apply(state, path, mode)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(?path, %error, "Wallpaper apply failed");
+        })
 }
 
 /// 手动覆盖 VRAM 状态并立即生效

@@ -298,7 +298,7 @@ pub fn handle_engine(fmt: &Formatter) -> Result<()> {
             fmt.print_kv("Fallback", reason);
         }
         if let Some(error) = &native.last_error {
-            fmt.print_kv("Last error", error);
+            fmt.print_kv("Last wallpaper error", &fmt.error(error));
         }
         fmt.print_kv("Video frames", &native.statistics.video_frames.to_string());
         fmt.print_kv("Dropped", &native.statistics.video_dropped.to_string());

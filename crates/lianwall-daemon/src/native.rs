@@ -212,7 +212,7 @@ impl NativeEngine {
                                                 r.fallback_reason = (!reason.is_empty()).then(|| reason.into_owned());
                                             } else {
                                                 r.phase = if result == -2 { NativePhase::Failed } else if worker_active.load(Ordering::Acquire) { NativePhase::Running } else { NativePhase::Idle };
-                                                r.last_error = response.as_ref().err().cloned();
+                                                r.last_error = response.as_ref().err().map(|reason| format!("{selected_path:?}: {reason}"));
                                             }
                                         });
                                         let _ = reply.send(response);

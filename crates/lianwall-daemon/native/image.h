@@ -118,10 +118,16 @@ done:
     }
     return ok;
 }
-static int decode_image(const char *path, struct image_data *out) {
+static int decode_image_with_reason(const char *path, struct image_data *out, const char **reason) {
+    *reason = "Cannot open local image file";
     struct stat st;
-    if (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size > 128 * 1024 * 1024)
+    if (stat(path, &st) || !S_ISREG(st.st_mode))
         return 0;
+    if (st.st_size > 128 * 1024 * 1024) {
+        *reason = "Image file exceeds 128 MiB";
+        return 0;
+    }
+    *reason = "Invalid or unsupported image data";
     const char *extension = strrchr(path, '.');
     if (extension && !strcasecmp(extension, ".farbfeld"))
         return decode_farbfeld(path, out);
@@ -151,7 +157,7 @@ static int decode_image(const char *path, struct image_data *out) {
         if (!probe)
             goto done;
         for (unsigned i = 0; i < f->nb_streams; i++) {
-            av_dict_set(&probe[i], "max_pixels", "16777216", 0);
+            av_dict_set(&probe[i], "max_pixels", "67108864", 0);
             av_dict_set(&probe[i], "threads", "1", 0);
         }
         unsigned streams = f->nb_streams;
@@ -185,12 +191,13 @@ static int decode_image(const char *path, struct image_data *out) {
     default:
         goto done;
     }
+    *reason = "Image decoder failed (input limit: 64 Mi pixels)";
     const AVCodec *codec = avcodec_find_decoder(f->streams[index]->codecpar->codec_id);
     if (!codec)
         goto done;
     c = avcodec_alloc_context3(codec);
     if (c) {
-        c->max_pixels = 16 * 1024 * 1024;
+        c->max_pixels = 64 * 1024 * 1024;
         c->thread_count = 1;
         c->err_recognition = AV_EF_CRCCHECK | AV_EF_CAREFUL;
     }
@@ -224,30 +231,37 @@ static int decode_image(const char *path, struct image_data *out) {
     }
     if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
         goto done;
-    if (frame->width < 1 || frame->height < 1 || frame->width > 8192 || frame->height > 8192)
+    *reason = "Unsupported image dimensions (maximum 16384 per side and 64 Mi pixels)";
+    if (frame->width < 1 || frame->height < 1 || frame->width > 16384 || frame->height > 16384)
         goto done;
-    if ((int64_t)frame->width * frame->height > 16 * 1024 * 1024 ||
-        frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
+    if ((int64_t)frame->width * frame->height > 64 * 1024 * 1024)
+        goto done;
+    *reason = "Unsupported HDR or color metadata";
+    if (frame->color_trc == AVCOL_TRC_SMPTE2084 || frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
         goto done;
     if (!av_frame_get_side_data(frame, AV_FRAME_DATA_ICC_PROFILE) &&
         ((frame->color_primaries != AVCOL_PRI_UNSPECIFIED &&
           frame->color_primaries != AVCOL_PRI_BT709) ||
          (frame->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != AVCOL_TRC_IEC61966_2_1)))
         goto done;
-    out->w = frame->width;
-    out->h = frame->height;
+    *reason = "Image conversion failed (pixel format, profile, orientation or memory)";
+    // Bound the cached/uploaded RGBA image independently of the source decode.
+    double scale = fmin(1.0, fmin(8192.0 / fmax(frame->width, frame->height),
+                                  sqrt((16.0 * 1024 * 1024) / ((double)frame->width * frame->height))));
+    out->w = (int)fmax(1, floor(frame->width * scale));
+    out->h = (int)fmax(1, floor(frame->height * scale));
     out->rgba = malloc((size_t)out->w * out->h * 4);
     if (!out->rgba)
         goto done;
     // Packed RGBA needs no conversion or second aligned output allocation.
-    if (frame->format == AV_PIX_FMT_RGBA) {
+    if (frame->format == AV_PIX_FMT_RGBA && frame->width == out->w && frame->height == out->h) {
         for (int row = 0; row < out->h; row++)
             memcpy(out->rgba + (size_t)row * out->w * 4,
                    frame->data[0] + (ptrdiff_t)row * frame->linesize[0], (size_t)out->w * 4);
         ok = normalize(out, frame);
         goto done;
     }
-    s = sws_getContext(out->w, out->h, frame->format, out->w, out->h, AV_PIX_FMT_RGBA, SWS_BILINEAR,
+    s = sws_getContext(frame->width, frame->height, frame->format, out->w, out->h, AV_PIX_FMT_RGBA, SWS_BILINEAR,
                        NULL, NULL, NULL);
     if (!s)
         goto done;
@@ -268,7 +282,7 @@ static int decode_image(const char *path, struct image_data *out) {
     converted->height = out->h;
     if (av_frame_get_buffer(converted, 64) < 0)
         goto done;
-    if (sws_scale(s, (const uint8_t *const *)frame->data, frame->linesize, 0, out->h,
+    if (sws_scale(s, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height,
                   converted->data, converted->linesize) != out->h)
         goto done;
     for (int row = 0; row < out->h; row++)
@@ -288,6 +302,10 @@ done:
         *out = (struct image_data){0};
     }
     return ok;
+}
+static inline int decode_image(const char *path, struct image_data *out) {
+    const char *reason;
+    return decode_image_with_reason(path, out, &reason);
 }
 static struct pl_frame rgb_frame(pl_tex texture) {
     return (struct pl_frame){

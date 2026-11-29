@@ -602,9 +602,9 @@ int lw_show(struct lw_engine *e, const char *path, const char *output, struct lw
     }
     struct image_data decoded = {0};
     if (target < 0) {
-        if (!decode_image(path, &decoded))
-            return fail(e, "Image decoding failed: unsupported format/color metadata, corrupt "
-                           "file, or resource limit");
+        const char *reason;
+        if (!decode_image_with_reason(path, &decoded, &reason))
+            return fail(e, reason);
         e->stats.decodes++;
         target = e->current == 0 ? 1 : 0;
     }

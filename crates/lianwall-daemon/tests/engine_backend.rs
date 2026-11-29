@@ -181,6 +181,7 @@ fn images_start_without_which_wait_until_ready_and_keep_video_on_image_failure()
     let failure = fixture.set(&image);
     assert_eq!(failure["type"], "Error");
     assert!(failure.to_string().contains("图片测试拒绝"));
+    assert!(failure.to_string().contains(image.to_str().unwrap()));
     assert_eq!(fixture.status()["current"], json!(video));
     assert_eq!(fixture.status()["engine"], "mpvpaper");
     fs::remove_file(fixture.dir.path().join("fail-image")).unwrap();
