@@ -223,6 +223,7 @@ fn map_event(event: &Event) -> Option<HookContext> {
     let mut env = vec![];
 
     match event {
+        Event::OutputChanged { .. } => None,
         Event::WallpaperChanged {
             path,
             mode,

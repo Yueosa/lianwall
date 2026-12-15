@@ -122,3 +122,100 @@ pub(crate) fn normalize_path(path: PathBuf) -> PathBuf {
             .unwrap_or(path)
     }
 }
+
+pub fn handle_output_playback(
+    fmt: &crate::output::Formatter,
+    output: String,
+    path: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use lianwall_core::socket::{Request, Response};
+    let request = match path {
+        Some(path) => Request::SetOutputWallpaper {
+            output,
+            path: path
+                .canonicalize()
+                .map_err(|error| HandlerError::Other(error.to_string()))?,
+        },
+        None => Request::GetOutputPlayback { output },
+    };
+    match connect()?.request(request)? {
+        Response::OutputPlayback(runtime) => {
+            println!("{}", serde_json::to_string_pretty(&runtime).unwrap())
+        }
+        Response::Ok if fmt.is_json() => println!(r#"{{"success":true}}"#),
+        Response::Ok => fmt.print_success("Wallpaper presented"),
+        _ => {
+            return Err(HandlerError::Other(
+                "Unexpected output playback response".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_output_step(
+    fmt: &crate::output::Formatter,
+    output: String,
+    backwards: bool,
+) -> Result<()> {
+    use lianwall_core::socket::{Request, Response};
+    let request = if backwards {
+        Request::PrevOutputWallpaper { output }
+    } else {
+        Request::NextOutputWallpaper { output }
+    };
+    match connect()?.request(request)? {
+        Response::Ok if fmt.is_json() => println!(r#"{{"success":true}}"#),
+        Response::Ok => fmt.print_success("Wallpaper presented"),
+        _ => {
+            return Err(HandlerError::Other(
+                "Unexpected output playback response".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_output_rotation(
+    fmt: &crate::output::Formatter,
+    output: String,
+    interval_secs: u32,
+) -> Result<()> {
+    use lianwall_core::socket::{Request, Response};
+    match connect()?.request(Request::SetOutputRotation {
+        output,
+        interval_secs,
+    })? {
+        Response::Ok if fmt.is_json() => println!(r#"{{"success":true}}"#),
+        Response::Ok => fmt.print_success("Output rotation updated"),
+        _ => {
+            return Err(HandlerError::Other(
+                "Unexpected output rotation response".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_output_batch(fmt: &crate::output::Formatter, backwards: bool) -> Result<()> {
+    use lianwall_core::socket::{Request, Response};
+    let Response::OutputBatch(results) =
+        connect()?.request(Request::StepAllOutputs { backwards })?
+    else {
+        return Err(HandlerError::Other(
+            "Unexpected output batch response".into(),
+        ));
+    };
+    if fmt.is_json() {
+        println!("{}", serde_json::to_string(&results).unwrap());
+    } else {
+        for result in results {
+            if let Some(error) = result.error {
+                fmt.print_error(&format!("{}: {error}", result.output));
+            } else {
+                fmt.print_success(&format!("{}: wallpaper presented", result.output));
+            }
+        }
+    }
+    Ok(())
+}

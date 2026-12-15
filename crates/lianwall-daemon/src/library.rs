@@ -22,6 +22,7 @@ struct LastPlayed {
 }
 
 struct Inner {
+    geometry: BTreeMap<PathBuf, lianwall_core::socket::MediaGeometry>,
     last_played: LastPlayed,
     schedules: BTreeMap<PathBuf, Vec<String>>,
     entries: BTreeMap<PathBuf, LibraryEntry>,
@@ -32,7 +33,7 @@ struct Inner {
     load_error: Option<String>,
     write_error: Option<String>,
 }
-pub struct LibraryStore(Mutex<Inner>);
+pub struct LibraryStore(Mutex<Inner>, Mutex<crate::media_geometry::GeometryIndex>);
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -41,16 +42,20 @@ fn now() -> u64 {
 }
 impl Default for LibraryStore {
     fn default() -> Self {
-        Self(Mutex::new(Inner {
-            last_played: LastPlayed::default(),
-            schedules: BTreeMap::new(),
-            entries: BTreeMap::new(),
-            active: None,
-            revision: 0,
-            file: None,
-            load_error: None,
-            write_error: None,
-        }))
+        Self(
+            Mutex::new(Inner {
+                last_played: LastPlayed::default(),
+                schedules: BTreeMap::new(),
+                geometry: BTreeMap::new(),
+                entries: BTreeMap::new(),
+                active: None,
+                revision: 0,
+                file: None,
+                load_error: None,
+                write_error: None,
+            }),
+            Mutex::default(),
+        )
     }
 }
 impl LibraryStore {
@@ -134,6 +139,19 @@ impl LibraryStore {
             persist(&mut inner).await;
         }
     }
+    pub async fn scan_geometry(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut index = self.1.lock().await;
+        if index.refresh(paths).await {
+            let mut inner = self.0.lock().await;
+            inner.geometry = index.geometries();
+            inner.revision = inner.revision.saturating_add(1);
+        }
+    }
+
+    pub(crate) async fn geometry(&self) -> BTreeMap<PathBuf, lianwall_core::socket::MediaGeometry> {
+        self.0.lock().await.geometry.clone()
+    }
+
     pub async fn restore_path(&self, video: bool, legacy: Option<&Path>) -> Option<PathBuf> {
         let inner = self.0.lock().await;
         let saved = if video {
@@ -210,6 +228,7 @@ impl LibraryStore {
             .take(limit.clamp(1, 128))
             .cloned()
             .map(|mut entry| {
+                entry.media_geometry = inner.geometry.get(&entry.path).copied();
                 entry.scanned_time_constraints = inner
                     .schedules
                     .get(&entry.path)

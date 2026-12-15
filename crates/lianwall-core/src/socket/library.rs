@@ -2,10 +2,27 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaOrientation {
+    Landscape,
+    Portrait,
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: MediaOrientation,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LibraryEntry {
     pub path: PathBuf,
     pub favorite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_geometry: Option<MediaGeometry>,
     /// Directory windows from the most recent scan; omitted for unrestricted or absent paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scanned_time_constraints: Vec<String>,

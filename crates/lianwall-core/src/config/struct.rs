@@ -14,6 +14,25 @@ pub struct Config {
     pub vram: VramConfig,
     #[serde(default)]
     pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub multi_output: MultiOutputConfig,
+}
+
+/// Settings specific to the native multi-output manager.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MultiOutputConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default)]
+    pub outputs: std::collections::BTreeMap<String, OutputConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OutputConfig {
+    pub mode: Option<WallMode>,
+    pub interval_secs: Option<u32>,
 }
 
 /// 路径配置

@@ -66,6 +66,7 @@ pub struct SpaceSummary {
 /// - **Prev**: cursor 后退一步，播放 entries[cursor]
 /// - **非导航触发（定时/模式切换等）**: 截断 cursor 之后的所有记录，追加新壁纸，cursor 指向末尾
 /// - **最大容量 100 条**: 超出时从前端移除最旧的记录
+#[derive(Default)]
 pub struct PlaybackHistory {
     /// 历史记录列表
     entries: Vec<PathBuf>,
@@ -319,6 +320,7 @@ impl AsyncEngineState {
 
 /// Daemon 共享状态
 pub struct SharedState {
+    pub(crate) output_playback: crate::output_playback::OutputPlayback,
     pub logs: crate::logging::LogStore,
     pub vram_probe_permit: Arc<tokio::sync::Semaphore>,
     pub library: crate::library::LibraryStore,
@@ -375,6 +377,18 @@ pub struct SharedState {
 }
 
 impl SharedState {
+    pub async fn load_output_state(&self, path: PathBuf) {
+        self.output_playback.load(path).await;
+    }
+
+    pub async fn seed_default_output(&self, path: Option<PathBuf>) {
+        self.output_playback.seed_default(self, path).await;
+    }
+
+    pub async fn watch_outputs(self: Arc<Self>, events: crate::event::EventBus) {
+        self.output_playback.watch(&self, &events).await;
+    }
+
     /// 初始化共享状态
     pub async fn init(config: Config) -> anyhow::Result<Arc<Self>> {
         let (shutdown_tx, _) = broadcast::channel(1);
@@ -407,6 +421,9 @@ impl SharedState {
             logs: crate::logging::LogStore::default(),
             vram_probe_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             library: crate::library::LibraryStore::default(),
+            output_playback: crate::output_playback::OutputPlayback::new(
+                config.multi_output.enabled,
+            ),
             config: RwLock::new(config),
             video_space: RwLock::new(video_space),
             image_space: RwLock::new(image_space),

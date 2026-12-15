@@ -31,6 +31,10 @@ use lianwall_daemon::{command, event::EventBus, hook, scheduler, server, state::
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "native-image")]
+    if lianwall_daemon::render_worker::run_if_requested().await? {
+        return Ok(());
+    }
     // Register before opening the server, so shutdown during startup is also captured.
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -50,6 +54,11 @@ async fn main() -> anyhow::Result<()> {
 
     // 初始化共享状态
     let state = SharedState::init(config.clone()).await?;
+    if let Some(directory) = dirs::data_dir() {
+        state
+            .load_output_state(directory.join("lianwall/outputs.json"))
+            .await;
+    }
     if let Some(directory) = dirs::state_dir() {
         state.logs.open(directory.join("lianwall/daemon.jsonl"));
     }
@@ -136,6 +145,14 @@ async fn main() -> anyhow::Result<()> {
     // 收集时间点（在过滤前收集，保留所有时间点信息）
     let mut all_wallpapers_for_time = video_wallpapers.clone();
     all_wallpapers_for_time.extend(image_wallpapers.clone());
+    let geometry_state = state.clone();
+    let geometry_paths: Vec<_> = all_wallpapers_for_time
+        .iter()
+        .map(|item| item.path.clone())
+        .collect();
+    let geometry_scan = tokio::spawn(async move {
+        geometry_state.library.scan_geometry(geometry_paths).await;
+    });
     let time_points = lianwall_core::wallpaper::collect_time_points(&all_wallpapers_for_time);
     tracing::info!("Found {} time points", time_points.len());
     state.set_time_points(time_points).await;
@@ -235,9 +252,12 @@ async fn main() -> anyhow::Result<()> {
         .restore_path(video, legacy)
         .await
         .filter(|p| p.is_file());
+    state.seed_default_output(restore.clone()).await;
     let cmd_handle = tokio::spawn(async move {
         command::run(state_clone, event_bus_clone, cmd_rx, restore).await;
     });
+
+    let output_watch = tokio::spawn(state.clone().watch_outputs(event_bus.clone()));
 
     // Scheduler Task
     let state_clone = Arc::clone(&state);
@@ -281,6 +301,8 @@ async fn main() -> anyhow::Result<()> {
     hook_handle.shutdown().await;
 
     let _ = library_checkpoint.await;
+    geometry_scan.abort();
+    let _ = geometry_scan.await;
     state.library.checkpoint().await;
 
     // 保存状态到持久化文件
@@ -306,6 +328,7 @@ async fn main() -> anyhow::Result<()> {
     // 触发关闭（通知所有 task）
     state.trigger_shutdown();
 
+    let _ = output_watch.await;
     lianwall_daemon::backend::shutdown_native(&state).await;
 
     // 停止引擎进程

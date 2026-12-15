@@ -9,6 +9,7 @@ pub mod event;
 pub mod handler;
 pub mod hook;
 pub mod ipc;
+mod output_playback;
 pub mod scheduler;
 pub mod server;
 pub mod state;
@@ -26,3 +27,8 @@ mod outputs;
 pub mod library;
 
 pub mod logging;
+
+mod media_geometry;
+
+#[cfg(feature = "native-image")]
+pub mod render_worker;

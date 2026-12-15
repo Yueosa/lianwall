@@ -143,7 +143,7 @@ impl Client {
     }
 
     /// 发送请求并接收响应（行分隔 JSON 协议，响应按请求 id 匹配）
-    fn request(&mut self, req: Request) -> Result<Response, ClientError> {
+    pub(crate) fn request(&mut self, req: Request) -> Result<Response, ClientError> {
         // 序列化并发送（带自增 id）
         self.next_id += 1;
         let id = self.next_id;

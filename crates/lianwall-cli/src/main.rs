@@ -62,6 +62,14 @@ fn main() {
         Command::Stop => handlers::handle_stop(&fmt),
         Command::Restart => handlers::handle_restart(&fmt),
         // 状态查询
+        Command::OutputSet { output, path } => {
+            handlers::handle_output_playback(&fmt, output, Some(path))
+        }
+        Command::OutputRotation {
+            output,
+            interval_secs,
+        } => handlers::handle_output_rotation(&fmt, output, interval_secs),
+        Command::OutputStatus { output } => handlers::handle_output_playback(&fmt, output, None),
         Command::Status => handlers::handle_status(&fmt),
         Command::Engine => handlers::handle_engine(&fmt),
         Command::Outputs => handlers::handle_outputs(&fmt),
@@ -71,10 +79,30 @@ fn main() {
         Command::Space { video, image } => handlers::handle_space(&fmt, video, image),
         Command::Time => handlers::handle_time(&fmt),
         // 壁纸控制
-        Command::Next => handlers::handle_next(&fmt),
-        Command::Prev => handlers::handle_prev(&fmt),
+        Command::Next { all: true, .. } => handlers::handle_output_batch(&fmt, false),
+        Command::Next {
+            output: None,
+            all: false,
+        } => handlers::handle_next(&fmt),
+        Command::Next {
+            output: Some(output),
+            all: false,
+        } => handlers::handle_output_step(&fmt, output, false),
+        Command::Prev { all: true, .. } => handlers::handle_output_batch(&fmt, true),
+        Command::Prev {
+            output: None,
+            all: false,
+        } => handlers::handle_prev(&fmt),
+        Command::Prev {
+            output: Some(output),
+            all: false,
+        } => handlers::handle_output_step(&fmt, output, true),
         Command::Switch => handlers::handle_switch(&fmt),
-        Command::Set { path } => handlers::handle_set(&fmt, path),
+        Command::Set { path, output: None } => handlers::handle_set(&fmt, path),
+        Command::Set {
+            path,
+            output: Some(output),
+        } => handlers::handle_output_playback(&fmt, output, Some(path)),
         Command::Mode { mode } => handlers::handle_mode(&fmt, mode),
         Command::Lock { path } => handlers::handle_lock(&fmt, path),
         Command::Unlock { path } => handlers::handle_unlock(&fmt, path),

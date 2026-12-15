@@ -101,7 +101,7 @@ pub async fn run(
     let mut startup = restore
         .map(|path| Request::SetWallpaper { path })
         .unwrap_or_else(|| next.clone());
-    let mut deadline = Some(tokio::time::Instant::now());
+    let mut deadline = (!state.output_playback.enabled).then(tokio::time::Instant::now);
     let mut retries = 0;
     while !state.is_shutting_down() {
         let msg = tokio::select! {

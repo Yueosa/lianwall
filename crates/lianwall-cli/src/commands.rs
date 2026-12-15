@@ -44,6 +44,13 @@ pub enum Command {
     Restart,
 
     // === 状态查询 ===
+    /// Play media on one output in the multi-output preview
+    OutputSet { output: String, path: PathBuf },
+    /// Show playback state for one preview output
+    OutputStatus { output: String },
+    /// Set one output rotation interval in seconds; zero pauses it
+    OutputRotation { output: String, interval_secs: u32 },
+
     /// Show daemon status
     Status,
 
@@ -92,10 +99,20 @@ pub enum Command {
 
     // === 壁纸控制 ===
     /// Switch to next wallpaper
-    Next,
+    Next {
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long, conflicts_with = "output")]
+        all: bool,
+    },
 
     /// Switch to previous wallpaper
-    Prev,
+    Prev {
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long, conflicts_with = "output")]
+        all: bool,
+    },
 
     /// Toggle between Video and Image mode
     Switch,
@@ -104,6 +121,8 @@ pub enum Command {
     Set {
         /// Path to wallpaper file
         path: PathBuf,
+        #[arg(long)]
+        output: Option<String>,
     },
 
     /// Set wallpaper mode
@@ -175,7 +194,7 @@ pub enum Command {
 
     /// Subscribe to daemon events (for debugging)
     ///
-    /// Available event types: wallpaper, status, config, space, vram, time, scan, error, engine, library, all
+    /// Available event types: wallpaper, status, config, space, vram, time, scan, error, engine, library, output, all
     Subscribe {
         /// Event types (default: legacy all; use all engine library to add diagnostics and favorites)
         #[arg(default_value = "all")]

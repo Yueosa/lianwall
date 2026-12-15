@@ -444,6 +444,7 @@ async fn image(state: &SharedState, path: &Path) -> anyhow::Result<()> {
 }
 
 pub async fn shutdown_native(state: &SharedState) {
+    state.output_playback.shutdown().await;
     #[cfg(not(feature = "native-image"))]
     let _ = state;
     #[cfg(feature = "native-image")]

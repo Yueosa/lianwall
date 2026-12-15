@@ -66,6 +66,16 @@ pub struct NativeRuntime {
     /// Sampled on state changes and approximately once per second while idle/running.
     pub statistics: EngineStatistics,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputPlaybackStatus {
+    #[serde(flatten)]
+    pub runtime: NativeRuntime,
+    pub rotation_interval_secs: u32,
+    pub next_switch_secs: Option<u64>,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct EngineStatistics {
     pub decodes: u64,
@@ -132,4 +142,11 @@ mod tests {
         let parsed: NativeRuntime = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.phase, NativePhase::Running);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputResult {
+    pub output: String,
+    pub success: bool,
+    pub error: Option<String>,
 }

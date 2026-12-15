@@ -27,6 +27,7 @@ pub fn parse_event_types(args: &[String]) -> Result<Vec<EventType>, ClientError>
             "all" => EventType::All,
             "wallpaper" | "wp" | "wallpaper_changed" => EventType::WallpaperChanged,
             "engine" | "engine_changed" => EventType::EngineChanged,
+            "output" | "output_changed" => EventType::OutputChanged,
             "library" | "library_changed" => EventType::LibraryChanged,
             "status" | "st" | "status_changed" => EventType::StatusChanged,
             "config" | "cfg" | "config_changed" => EventType::ConfigChanged,
@@ -158,6 +159,9 @@ fn print_event(fmt: &Formatter, event: &Event) {
     let timestamp = chrono::Local::now().format("%H:%M:%S");
 
     match event {
+        Event::OutputChanged { output, reason } => {
+            fmt.print_info(&format!("OutputChanged {output} {reason:?}"))
+        }
         Event::LibraryChanged { path, favorite } => fmt.print_info(&format!(
             "LibraryChanged {} favorite={favorite}",
             path.display()

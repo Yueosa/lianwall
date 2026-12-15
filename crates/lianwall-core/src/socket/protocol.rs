@@ -91,6 +91,31 @@ pub enum Request {
     /// Read-only output discovery in the daemon Wayland session.
     GetOutputs,
 
+    SetOutputWallpaper {
+        output: String,
+        path: PathBuf,
+    },
+    SetOutputRotation {
+        output: String,
+        interval_secs: u32,
+    },
+    SetOutputMode {
+        output: String,
+        mode: WallMode,
+    },
+    StepAllOutputs {
+        backwards: bool,
+    },
+    PrevOutputWallpaper {
+        output: String,
+    },
+    NextOutputWallpaper {
+        output: String,
+    },
+    GetOutputPlayback {
+        output: String,
+    },
+
     /// Bounded, read-only GPU query using saved settings or an unsaved draft.
     TestVram {
         #[serde(default)]
@@ -115,7 +140,10 @@ pub enum Request {
     },
 
     /// Explicit idempotent favorite assignment; does not alter rotation locks.
-    SetFavorite { path: PathBuf, favorite: bool },
+    SetFavorite {
+        path: PathBuf,
+        favorite: bool,
+    },
 
     /// 获取向量空间快照
     /// - `mode`: None = 当前模式, Some = 指定模式
@@ -155,19 +183,29 @@ pub enum Request {
     },
 
     /// 指定壁纸
-    SetWallpaper { path: PathBuf },
+    SetWallpaper {
+        path: PathBuf,
+    },
 
     /// 切换模式
-    SetMode { mode: WallMode },
+    SetMode {
+        mode: WallMode,
+    },
 
     /// 锁定壁纸
-    Lock { path: PathBuf },
+    Lock {
+        path: PathBuf,
+    },
 
     /// 解锁壁纸
-    Unlock { path: PathBuf },
+    Unlock {
+        path: PathBuf,
+    },
 
     /// 切换锁定状态
-    ToggleLock { path: PathBuf },
+    ToggleLock {
+        path: PathBuf,
+    },
 
     /// 设置配置字段
     SetConfig {
@@ -230,6 +268,13 @@ impl Request {
             Request::GetStatus => "GetStatus",
             Request::GetEngineInfo => "GetEngineInfo",
             Request::GetOutputs => "GetOutputs",
+            Request::SetOutputWallpaper { .. } => "SetOutputWallpaper",
+            Request::SetOutputRotation { .. } => "SetOutputRotation",
+            Request::SetOutputMode { .. } => "SetOutputMode",
+            Request::StepAllOutputs { .. } => "StepAllOutputs",
+            Request::PrevOutputWallpaper { .. } => "PrevOutputWallpaper",
+            Request::NextOutputWallpaper { .. } => "NextOutputWallpaper",
+            Request::GetOutputPlayback { .. } => "GetOutputPlayback",
             Request::TestVram { .. } => "TestVram",
             Request::GetLogs { .. } => "GetLogs",
             Request::GetLibrary { .. } => "GetLibrary",
@@ -295,6 +340,8 @@ pub enum Response {
     EngineInfo(super::engine::EngineInfo),
 
     Outputs(super::engine::OutputSnapshot),
+    OutputPlayback(super::engine::OutputPlaybackStatus),
+    OutputBatch(Vec<super::engine::OutputResult>),
 
     Library(super::library::LibrarySnapshot),
     VramTest(crate::gpu::VramProbe),
@@ -456,6 +503,8 @@ pub enum EventType {
     EngineChanged,
     /// Opt-in persistent metadata assignment (excluded from legacy All).
     LibraryChanged,
+    /// Explicit subscription for per-output playback changes.
+    OutputChanged,
     /// 全部事件
     All,
 }
@@ -480,6 +529,9 @@ impl EventType {
             if types.contains(&EventType::LibraryChanged) {
                 expanded.push(EventType::LibraryChanged);
             }
+            if types.contains(&EventType::OutputChanged) {
+                expanded.push(EventType::OutputChanged);
+            }
             expanded
         } else {
             types.to_vec()
@@ -491,10 +543,26 @@ impl EventType {
 // 事件 (Event)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputChange {
+    Connected,
+    Disconnected,
+    Presented,
+    Restored,
+    Detached,
+    RotationChanged,
+    Failed,
+}
+
 /// 服务端推送事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data")]
 pub enum Event {
+    OutputChanged {
+        output: String,
+        reason: OutputChange,
+    },
     /// 壁纸切换
     WallpaperChanged {
         /// 壁纸路径
@@ -592,6 +660,7 @@ impl Event {
             Event::StatusChanged { .. } => EventType::StatusChanged,
             Event::EngineChanged { .. } => EventType::EngineChanged,
             Event::LibraryChanged { .. } => EventType::LibraryChanged,
+            Event::OutputChanged { .. } => EventType::OutputChanged,
             Event::ConfigChanged { .. } => EventType::ConfigChanged,
             Event::SpaceUpdated { .. } => EventType::SpaceUpdated,
             Event::VramChanged { .. } => EventType::VramChanged,
@@ -608,6 +677,7 @@ impl Event {
             Event::StatusChanged { .. } => "StatusChanged",
             Event::EngineChanged { .. } => "EngineChanged",
             Event::LibraryChanged { .. } => "LibraryChanged",
+            Event::OutputChanged { .. } => "OutputChanged",
             Event::ConfigChanged { .. } => "ConfigChanged",
             Event::SpaceUpdated { .. } => "SpaceUpdated",
             Event::VramChanged { .. } => "VramChanged",

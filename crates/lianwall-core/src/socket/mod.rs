@@ -60,6 +60,7 @@ pub use protocol::{
     HookInfo,
     MAX_MESSAGE_SIZE,
     ModeSchedule,
+    OutputChange,
     // 常量
     PROTOCOL_VERSION,
     // 请求

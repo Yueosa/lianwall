@@ -222,6 +222,29 @@ async fn process_request(
         }
     };
 
+    let request = if state.output_playback.enabled {
+        use crate::output_playback::OutputPlayback;
+        match request {
+            Request::SetMode { mode } => Request::SetOutputMode {
+                output: OutputPlayback::default_output(state).await,
+                mode,
+            },
+            Request::SetWallpaper { path } => Request::SetOutputWallpaper {
+                output: OutputPlayback::default_output(state).await,
+                path,
+            },
+            Request::Prev { trigger_hint: None } => Request::PrevOutputWallpaper {
+                output: OutputPlayback::default_output(state).await,
+            },
+            Request::Next { trigger_hint: None } => Request::NextOutputWallpaper {
+                output: OutputPlayback::default_output(state).await,
+            },
+            request => request,
+        }
+    } else {
+        request
+    };
+
     tracing::debug!("Connection #{} request: {:?}", conn_state.id, request);
 
     // 根据请求类型分发
@@ -232,8 +255,10 @@ async fn process_request(
             protocol_version: lianwall_core::socket::PROTOCOL_VERSION,
         }),
 
-        Request::GetStatus
-        | Request::GetLogs { .. }
+        Request::GetStatus if !state.output_playback.enabled => {
+            Some(handler::handle_query(state, request).await)
+        }
+        Request::GetLogs { .. }
         | Request::GetLibrary { .. }
         | Request::GetEngineInfo
         | Request::GetConfig { .. }
@@ -243,7 +268,16 @@ async fn process_request(
 
         // Registry discovery can wait on a compositor. Keep this connection's
         // reads/events responsive and preserve the usual tagged/legacy ordering.
-        Request::GetOutputs | Request::TestVram { .. } => {
+        Request::GetStatus
+        | Request::GetOutputs
+        | Request::TestVram { .. }
+        | Request::SetOutputWallpaper { .. }
+        | Request::SetOutputRotation { .. }
+        | Request::SetOutputMode { .. }
+        | Request::StepAllOutputs { .. }
+        | Request::PrevOutputWallpaper { .. }
+        | Request::NextOutputWallpaper { .. }
+        | Request::GetOutputPlayback { .. } => {
             if conn_state.pending_commands.len() >= MAX_PENDING_COMMANDS {
                 return Some(PendingResponse::new(
                     id,
@@ -252,8 +286,73 @@ async fn process_request(
                 ));
             }
             let state = state.clone();
+            let events = event_bus.clone();
             conn_state.pending_commands.spawn(async move {
-                let response = handler::handle_query(&state, request).await;
+                let response = match request {
+                    Request::SetOutputWallpaper { output, path } => {
+                        state
+                            .output_playback
+                            .set(
+                                &state,
+                                &events,
+                                output,
+                                crate::output_playback::OutputAction::Set(path),
+                            )
+                            .await
+                    }
+                    Request::SetOutputMode { output, mode } => {
+                        state
+                            .output_playback
+                            .set(
+                                &state,
+                                &events,
+                                output,
+                                crate::output_playback::OutputAction::Mode(mode),
+                            )
+                            .await
+                    }
+                    Request::StepAllOutputs { backwards } => {
+                        state
+                            .output_playback
+                            .step_all(&state, &events, backwards)
+                            .await
+                    }
+                    Request::PrevOutputWallpaper { output } => {
+                        state
+                            .output_playback
+                            .set(
+                                &state,
+                                &events,
+                                output,
+                                crate::output_playback::OutputAction::Prev,
+                            )
+                            .await
+                    }
+                    Request::NextOutputWallpaper { output } => {
+                        state
+                            .output_playback
+                            .set(
+                                &state,
+                                &events,
+                                output,
+                                crate::output_playback::OutputAction::Next,
+                            )
+                            .await
+                    }
+                    Request::SetOutputRotation {
+                        output,
+                        interval_secs,
+                    } => {
+                        state
+                            .output_playback
+                            .set_rotation(&events, &output, interval_secs)
+                            .await
+                    }
+                    Request::GetOutputPlayback { output } => {
+                        state.output_playback.status(&output).await
+                    }
+                    _ => handler::handle_query(&state, request).await,
+                };
                 PendingResponse::new(id, legacy_order, response)
             });
             None
@@ -514,6 +613,7 @@ fn get_request_timeout_by_name(cmd_name: &str) -> Duration {
 /// 将内部事件映射到 EventType（用于订阅过滤）
 fn event_to_type(event: &Event) -> EventType {
     match event {
+        Event::OutputChanged { .. } => EventType::OutputChanged,
         Event::LibraryChanged { .. } => EventType::LibraryChanged,
         Event::WallpaperChanged { .. } => EventType::WallpaperChanged,
         Event::ModeChanged { .. } => EventType::StatusChanged,
@@ -536,6 +636,12 @@ fn event_to_response(event: &Event) -> Option<Response> {
     };
 
     match event {
+        Event::OutputChanged { output, reason } => {
+            Some(Response::Event(SocketEvent::OutputChanged {
+                output: output.clone(),
+                reason: *reason,
+            }))
+        }
         Event::LibraryChanged { path, favorite } => {
             Some(Response::Event(SocketEvent::LibraryChanged {
                 path: path.clone(),
@@ -799,6 +905,33 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn per_output_events_require_explicit_subscription() {
+        let (mut legacy, legacy_bus, _, legacy_task) = fixture().await;
+        legacy.subscribe().await;
+        let (mut explicit, explicit_bus, _, explicit_task) = fixture().await;
+        explicit.send("{\"id\":1,\"cmd\":\"Subscribe\",\"events\":[\"all\",\"output_changed\"],\"immediate_sync\":false}\n").await;
+        assert_eq!(explicit.receive().await["type"], "Subscribed");
+
+        for bus in [legacy_bus, explicit_bus] {
+            bus.publish(Event::OutputChanged {
+                output: "HDMI-A-1".to_owned(),
+                reason: lianwall_core::socket::OutputChange::Restored,
+            });
+        }
+        let event = explicit.receive().await;
+        assert_eq!(event["payload"]["event"], "OutputChanged");
+        assert_eq!(event["payload"]["data"]["output"], "HDMI-A-1");
+        assert_eq!(event["payload"]["data"]["reason"], "restored");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), legacy.reader.next_line())
+                .await
+                .is_err()
+        );
+        legacy_task.abort();
+        explicit_task.abort();
     }
 
     struct Client {

@@ -58,7 +58,18 @@ pub async fn handle_query(state: &Arc<SharedState>, request: Request) -> Respons
 
 /// 获取状态
 async fn get_status(state: &Arc<SharedState>) -> Response {
-    let engine = state.get_engine_state().await;
+    let mut engine = state.get_engine_state().await;
+    let mut preview_deadline = None;
+    if state.output_playback.enabled {
+        let output = crate::output_playback::OutputPlayback::default_output(state).await;
+        if let Response::OutputPlayback(status) = state.output_playback.status(&output).await {
+            preview_deadline = status.next_switch_secs;
+            let runtime = status.runtime;
+            engine.current = runtime.current;
+            engine.mode = runtime.media.unwrap_or(engine.mode);
+            engine.native_running = runtime.phase == lianwall_core::socket::NativePhase::Running;
+        }
+    }
     let gpu_snapshot = state.get_gpu_snapshot().await;
     let time_points = state.get_time_points().await;
 
@@ -99,7 +110,11 @@ async fn get_status(state: &Arc<SharedState>) -> Response {
     let time_points_count = time_points.len();
 
     // 获取下次切换的剩余秒数（真实倒计时）
-    let next_switch_secs = state.next_switch_remaining_secs().await;
+    let next_switch_secs = if state.output_playback.enabled {
+        preview_deadline
+    } else {
+        state.next_switch_remaining_secs().await
+    };
 
     Response::Status(StatusInfo {
         mode,

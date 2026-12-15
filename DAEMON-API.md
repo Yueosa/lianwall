@@ -1380,3 +1380,152 @@ CLI查询本身成功退出；调用方应检查available。协议/传输错误�
 空间条目的可选字段 `time_constraints` 按从外到内列出本地时间范围，例如 `["08:00–18:00", "12:00–13:30"]`。所有范围必须同时满足，含起点、不含终点；跨午夜范围延续到次日。无约束时省略该字段。
 
 `GetLibrary` 的条目可附带 `scanned_time_constraints`，格式同上。只有本次扫描中仍存在且受时间限制的文件带此字段。图库将其与当前模式的 `GetSpace` 合并，用于浏览和收藏时段外的壁纸；轮换候选仍由 `GetSpace` 决定。
+
+## 多输出播放
+
+在配置中设置 `[multi_output]` 下的 `enabled = true`，然后启动编译了原生引擎的 daemon。建议给测试实例使用独立的 socket、PID 文件和 XDG 数据目录。
+
+- `SetOutputWallpaper` 接收 `output`（如 `"DP-1"`）及绝对 `path`。
+  成功呈现后返回 `Ok`，失败返回 `Error`。
+- `GetOutputPlayback` 接收 `output`，成功返回 `OutputPlayback`，
+  payload 使用原生引擎运行状态结构。尚无播放实例的输出返回 `NotFound`。
+- CLI 可用 `lianwall output-set DP-1 /absolute/path/video.mp4` 和
+  `lianwall output-status DP-1 --json` 验证。
+- 预览支持逐屏手动播放、轮换和最近壁纸恢复。输出旋转后，下次切换会读取新方向。
+
+图库条目的可选字段 `media_geometry` 包含 `width`、`height` 和
+`orientation`（`landscape`、`portrait` 或 `square`）。有效尺寸计入
+像素宽高比和直角旋转元数据。daemon 通过 `ffprobe` 在后台探测尺寸，
+最多同时处理四个文件。文件未变化时，本次 daemon 会话内的重新扫描复用
+已识别的尺寸。探测未完成、工具不可用或格式无法识别时，条目省略该字段。
+
+`NextOutputWallpaper` 接收 `output`，CLI 对应 `lianwall next --output HDMI-A-1`。
+它读取该输出的当前 Wayland 变换，从该输出当前媒体类型的可用时段候选中挑选壁纸。
+有同方向候选时优先使用该组。组内按路径顺序循环，作为手动切换预览。
+
+每个已启用的预览输出由 daemon 管理一个独立渲染进程。成功完成输出探测后，
+daemon 会回收离线输出的子进程，并在同名同描述的输出重新出现后尝试恢复媒体。
+预览模式下，`set`、`next`、`prev` 和 `status` 默认指向启动模式配置的输出。
+默认输出成功完成手动切换时发送旧版 `WallpaperChanged`。
+
+预览 daemon 将各屏最近成功呈现的文件写入
+`$XDG_DATA_HOME/lianwall/outputs.json`（默认在 `~/.local/share` 下）。
+重启后按输出名和描述匹配，等待对应输出就绪再恢复。默认输出首次成功恢复
+时发送带 `daemon_start` 的旧版壁纸事件，普通拔插恢复不重复触发。
+
+`SetOutputRotation` 接收 `output` 和无符号整数 `interval_secs`。
+CLI 预览用法为 `lianwall output-rotation HDMI-A-1 60`。间隔设为零
+会暂停该输出的自动轮换；重新设置正间隔会从当前时间重新计时。轮换使用
+该输出当前媒体类型、目录时段与方向候选，间隔随该输出的最近成功壁纸保存。
+
+`GetOutputPlayback` 附带该屏的 `rotation_interval_secs`、`next_switch_secs`、
+`can_go_back` 和 `can_go_forward`。间隔为零表示暂停，倒计时为 `null` 时
+没有轮换截止时间。`PrevOutputWallpaper` 对应该屏的 `lianwall prev --output HDMI-A-1`，
+`next --output` 优先沿历史前进，走到末尾时再选新壁纸。只有呈现成功后才推进历史。
+
+客户端可显式订阅 `output_changed`（CLI 为 `lianwall subscribe output --json`）。
+事件 `OutputChanged` 带 `output` 和 `reason`，原因包括 `connected`、`disconnected`、
+`presented`、`restored`、`detached`、`rotation_changed` 和 `failed`。收到后可查询
+`GetOutputPlayback` 刷新对应输出。断线重连时先订阅，再调用 `GetOutputs`
+并查询当前输出；接入、断开事件也覆盖尚无播放实例的输出。旧版 `all` 不自动包含
+`output_changed`。逐屏事件不会直接触发旧版壁纸 Hook。
+
+### GUI 联调顺序
+
+GUI 可以先按下列预览接口开发。使用同一源码构建的 daemon 和 CLI，
+并让 GUI 显式连接测试 socket。使用启用了多输出的配置，在隔离的 Wayland 会话运行这组命令：
+
+```sh
+preview=$(mktemp -d /tmp/lianwall-gui.XXXXXX)
+export XDG_CONFIG_HOME="$preview/config"
+export XDG_DATA_HOME="$preview/data"
+export XDG_STATE_HOME="$preview/state"
+export XDG_CACHE_HOME="$preview/cache"
+mkdir -p "$XDG_CONFIG_HOME/lianwall"
+sed "s@^socket_path = .*@socket_path = \"$preview/daemon.sock\"@;
+     s@^pid_path = .*@pid_path = \"$preview/daemon.pid\"@" \
+    "$HOME/.config/lianwall/config.toml" > "$XDG_CONFIG_HOME/lianwall/config.toml"
+# In the copied config, set [multi_output] enabled = true before starting.
+${EDITOR:-vi} "$XDG_CONFIG_HOME/lianwall/config.toml"
+./target/debug/lianwalld
+```
+
+将 GUI 指向上述 `$preview/daemon.sock`。在同一份 XDG 配置下，CLI 可用
+`./target/debug/lianwall outputs --json` 和
+`./target/debug/lianwall output-status HDMI-A-1 --json` 对照返回值。
+状态查询要在该屏首次成功播放后才会返回播放数据。
+
+
+每个请求和响应占一行 JSON。连接后先订阅事件，再查询输出列表和各屏状态。
+同一连接上的事件与命令回执可能交错，客户端应按请求 ID 匹配回执。
+
+```jsonl
+{"id":1,"cmd":"Subscribe","events":["output_changed"],"immediate_sync":false}
+{"id":2,"cmd":"GetOutputs"}
+{"id":3,"cmd":"GetOutputPlayback","output":"HDMI-A-1"}
+{"id":4,"cmd":"SetOutputWallpaper","output":"HDMI-A-1","path":"/absolute/path/portrait.png"}
+{"id":5,"cmd":"SetOutputRotation","output":"HDMI-A-1","interval_secs":30}
+{"id":6,"cmd":"PrevOutputWallpaper","output":"HDMI-A-1"}
+```
+
+例如副屏恢复事件的响应体为：
+
+```json
+{"type":"Event","payload":{"event":"OutputChanged","data":{"output":"HDMI-A-1","reason":"restored"}}}
+```
+
+收到事件后可以合并同一输出的刷新请求。输出消失或尚无播放实例时，
+`GetOutputPlayback` 可能返回 `NotFound`，此时重新查询 `GetOutputs` 更新列表。
+断线重连后重走订阅和快照流程。前后历史当前只在单次会话内保存。
+
+`StepAllOutputs` 接收布尔值 `backwards`，对应 `next --all` 和 `prev --all`。
+响应 `OutputBatch` 是按输出名排序的数组，每项包含 `output`、`success` 和
+`error`，其中 `error=null` 表示该屏成功。批量命令已成功派发后，由客户端
+读取逐屏结果判断部分失败。
+
+可在 daemon 配置中指定默认输出及某屏第一次轮换的模式和间隔。已有输出
+保存的轮换间隔优先。未指定默认输出时沿用旧单屏启动模式对应的配置。
+
+```toml
+[multi_output]
+enabled = true
+primary = "DP-1"
+
+[multi_output.outputs.HDMI-A-1]
+mode = "Image"
+interval_secs = 90
+```
+
+`SetOutputMode` 接收 `output` 和 `mode`（`Image` 或 `Video`），成功呈现后提交该屏模式。省略输出的旧 `SetMode` 定位到默认主屏。显式设置文件可使用 `lianwall set /absolute/path/portrait.png --output HDMI-A-1`。
+
+### 接手清单
+
+本提交是多输出开发基线，二进制版本仍沿用工作区的 6.0.4。GUI 应使用本提交
+构建的 daemon 联调。通过 `GetOutputs` 获取输出名称，用输出名调用逐屏命令。
+`OutputChanged` 是刷新信号，播放状态以 `GetOutputPlayback` 的回执为准。
+旧版 `wallpaper_changed` Hook 的兼容约定见 [HOOKS.md](HOOKS.md#多输出迁移约定)。
+
+| 接手位置 | 主要职责 |
+| --- | --- |
+| `crates/lianwall-core/src/socket/protocol.rs`、`engine.rs` | 请求、响应与订阅数据结构 |
+| `crates/lianwall-daemon/src/output_playback.rs` | 输出匹配、轮换、历史、恢复、主屏 Hook 路由 |
+| `crates/lianwall-daemon/src/render_worker.rs` | 每屏渲染进程及私有通信 |
+| `crates/lianwall-daemon/src/media_geometry.rs` | 图库方向探测及会话缓存 |
+| `crates/lianwall-cli/src/commands.rs` | CLI 命令与参数 |
+
+先补齐以下发布缺口：
+
+1. 将旧版 `switch`、`rotation pause/resume/status` 一并路由到默认输出。
+   对比执行前后的逐屏快照，确认实际计时状态和命令回执一致。
+2. 将配置中的画面适配、视频解码与过渡参数传入逐屏渲染进程。
+   每屏当前实现使用固定裁切、自动解码以及即时图片切换。
+3. 用隔离双屏会话串测两屏自动轮换、暂停一屏、历史前后切换、重启恢复，
+   并用记录 `LIANWALL_PATH` 的测试 Hook 确认主屏触发、副屏静默。
+   实际主题脚本也应在测试会话中复测。物理拔插列为未验证项。
+4. 验收后冻结协议、更新版本和发布文档，再交付正式 daemon 与 CLI。
+
+原生 `cargo test --workspace --offline` 已通过。此前在 Hyprland 的真实
+会话中验证了双屏独立呈现、竖屏选图、虚拟副屏拔插以及副屏进程故障恢复。
+隔离合成器尝试在启动图形后端时失败，完整双屏重启呈现与主题脚本仍待验收。
+独立进程故障测试可用 `cargo test -p lianwall-daemon --test render_worker` 重跑，
+这项测试不需要连接 Wayland。

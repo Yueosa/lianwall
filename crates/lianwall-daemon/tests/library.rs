@@ -107,7 +107,7 @@ fn favorites_survive_real_daemon_restart_and_push_only_after_save() {
     assert_eq!(
         request(
             &mut subscriber,
-            json!({"id":1,"cmd":"Subscribe","events":["all","library_changed"],"immediate_sync":false})
+            json!({"id":1,"cmd":"Subscribe","events":["library_changed"],"immediate_sync":false})
         )["type"],
         "Subscribed"
     );

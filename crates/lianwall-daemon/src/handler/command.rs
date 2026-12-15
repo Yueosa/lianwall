@@ -67,6 +67,21 @@ pub async fn handle_command(
     event_bus: &EventBus,
     request: Request,
 ) -> Response {
+    if state.output_playback.enabled
+        && matches!(
+            request,
+            Request::Next { .. }
+                | Request::Prev { .. }
+                | Request::SetWallpaper { .. }
+                | Request::SetMode { .. }
+                | Request::VramOverride { .. }
+        )
+    {
+        return Response::error(
+            ErrorCode::InvalidRequest,
+            "Use output-specific playback in multi-output preview",
+        );
+    }
     match request {
         Request::Ping => Response::Pong {
             uptime_secs: state.uptime_secs(),
@@ -841,6 +856,11 @@ async fn handle_rescan(state: &Arc<SharedState>, event_bus: &EventBus) -> Respon
                         .collect(),
                 )
             }))
+            .await;
+
+        state
+            .library
+            .scan_geometry(all_wallpapers.iter().map(|item| item.path.clone()))
             .await;
 
         // 保存原始扫描总数（过滤前）到 state，供 status 查询
