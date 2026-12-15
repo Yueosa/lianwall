@@ -95,9 +95,8 @@ struct SideData {
     rotation: Option<i32>,
 }
 
-async fn probe(path: &Path) -> Option<MediaGeometry> {
-    let mut command = tokio::process::Command::new("ffprobe");
-    command.kill_on_drop(true).args([
+fn probe_args(path: &Path) -> Vec<&'static str> {
+    let mut args = vec![
         "-v",
         "error",
         "-protocol_whitelist",
@@ -108,15 +107,37 @@ async fn probe(path: &Path) -> Option<MediaGeometry> {
         "1",
         "-select_streams",
         "V:0",
-    ]);
-    if !lianwall_core::wallpaper::is_video_path(path) {
-        // Image orientation can appear only on the first decoded frame.
-        command.args(["-read_intervals", "%+#1", "-show_frames"]);
+    ];
+    if lianwall_core::wallpaper::is_video_path(path) {
+        // Never request `frame=...` for videos: ffprobe implicitly decodes every frame.
+        args.extend([
+            "-show_entries",
+            "stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+        ]);
+    } else {
+        // Image EXIF orientation can appear only on the first decoded frame.
+        args.extend([
+            "-read_intervals",
+            "%+#1",
+            "-show_frames",
+            "-show_entries",
+            "frame=width,height:frame_side_data=rotation:stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
+        ]);
     }
-    let output = tokio::time::timeout(Duration::from_secs(3), command.args([
-        "-show_entries", "frame=width,height:frame_side_data=rotation:stream=width,height,sample_aspect_ratio:stream_side_data=rotation",
-        "-of", "json", "-i",
-    ]).arg(path).stderr(std::process::Stdio::null()).output()).await.ok()?.ok()?;
+    args.extend(["-of", "json", "-i"]);
+    args
+}
+
+async fn probe(path: &Path) -> Option<MediaGeometry> {
+    let mut command = tokio::process::Command::new("ffprobe");
+    command.kill_on_drop(true).args(probe_args(path)).arg(path);
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        command.stderr(std::process::Stdio::null()).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -184,6 +205,21 @@ mod tests {
                 height: 768,
                 orientation: MediaOrientation::Portrait
             })
+        );
+    }
+
+    #[test]
+    fn video_probe_args_do_not_enable_frame_decoding() {
+        let video_args = probe_args(Path::new("/walls/loop.mp4"));
+        assert!(!video_args.contains(&"-show_frames"));
+        assert!(video_args.iter().all(|arg| !arg.contains("frame=")));
+
+        let image_args = probe_args(Path::new("/walls/photo.jpg"));
+        assert!(image_args.contains(&"-show_frames"));
+        assert!(
+            image_args
+                .iter()
+                .any(|arg| arg.contains("frame=width,height"))
         );
     }
 }
