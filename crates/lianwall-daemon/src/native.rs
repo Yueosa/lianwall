@@ -215,6 +215,7 @@ impl NativeEngine {
                                                 r.last_error = response.as_ref().err().map(|reason| format!("{selected_path:?}: {reason}"));
                                             }
                                         });
+                                        if result == -2 { worker_alive.store(false, Ordering::Release); }
                                         let _ = reply.send(response);
                                         if result == -2 {
                                             break 'worker;
@@ -223,6 +224,7 @@ impl NativeEngine {
                                 }
                             }
                             if lw_pump(engine, -1) < 0 {
+                                worker_alive.store(false, Ordering::Release);
                                 tracing::warn!(
                                     error = %CStr::from_ptr(lw_error(engine)).to_string_lossy(),
                                     "Native media renderer stopped"
@@ -267,6 +269,10 @@ impl NativeEngine {
             worker: Mutex::new(Some(worker)),
         })
     }
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     /// Does not send a worker command or touch its wake socket.
     pub fn runtime(&self) -> NativeRuntime {
         self.runtime

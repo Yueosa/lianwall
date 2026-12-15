@@ -219,8 +219,24 @@ async fn main() -> anyhow::Result<()> {
     // Command Queue Task
     let state_clone = Arc::clone(&state);
     let event_bus_clone = event_bus.clone();
+    let mode = *state.engine.mode.read().await;
+    let video = mode == lianwall_core::config::WallMode::Video;
+    let legacy = weights.as_ref().and_then(|weights| {
+        if video {
+            &weights.video
+        } else {
+            &weights.image
+        }
+        .current_path
+        .as_deref()
+    });
+    let restore = state
+        .library
+        .restore_path(video, legacy)
+        .await
+        .filter(|p| p.is_file());
     let cmd_handle = tokio::spawn(async move {
-        command::run(state_clone, event_bus_clone, cmd_rx).await;
+        command::run(state_clone, event_bus_clone, cmd_rx, restore).await;
     });
 
     // Scheduler Task
@@ -240,53 +256,6 @@ async fn main() -> anyhow::Result<()> {
     }));
 
     tracing::info!("All tasks started, daemon is ready");
-
-    // 应用初始壁纸
-    {
-        let mode = *state.engine.mode.read().await;
-        let video = mode == lianwall_core::config::WallMode::Video;
-        let legacy = weights.as_ref().and_then(|weights| {
-            if video {
-                &weights.video
-            } else {
-                &weights.image
-            }
-            .current_path
-            .as_deref()
-        });
-        let mut restored = false;
-        if let Some(path) = state.library.restore_path(video, legacy).await {
-            if path.is_file() {
-                tracing::info!("Restoring last wallpaper: {:?}", path);
-                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-                if cmd_queue
-                    .sender()
-                    .send(command::CommandMsg {
-                        request: lianwall_core::socket::Request::SetWallpaper { path },
-                        response_tx,
-                    })
-                    .await
-                    .is_ok()
-                {
-                    restored = matches!(response_rx.await, Ok(lianwall_core::socket::Response::Ok));
-                }
-            }
-        }
-        if !restored {
-            // 没有上次记录，抽一张新的
-            tracing::info!("No restorable wallpaper, selecting a rotation candidate");
-            let (response_tx, _) = tokio::sync::oneshot::channel();
-            let _ = cmd_queue
-                .sender()
-                .send(command::CommandMsg {
-                    request: lianwall_core::socket::Request::Next {
-                        trigger_hint: Some(lianwall_core::socket::WallpaperTrigger::DaemonStart),
-                    },
-                    response_tx,
-                })
-                .await;
-        }
-    }
 
     // 等待关闭信号
 

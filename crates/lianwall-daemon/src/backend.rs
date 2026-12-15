@@ -249,6 +249,23 @@ async fn video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native-image")]
+async fn native_engine(state: &SharedState) -> anyhow::Result<Arc<crate::native::NativeEngine>> {
+    let mut slot = state.engine.native.lock().await;
+    if let Some(engine) = slot.as_ref() {
+        if engine.is_alive() {
+            return Ok(engine.clone());
+        }
+        tracing::info!("Joining stopped native media worker before recreating it");
+        engine.shutdown().await;
+    }
+    let engine = Arc::new(crate::native::NativeEngine::with_updates(
+        state.engine.native_updates.clone(),
+    )?);
+    *slot = Some(engine.clone());
+    Ok(engine)
+}
+
 async fn native_video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     #[cfg(not(feature = "native-image"))]
     {
@@ -261,15 +278,7 @@ async fn native_video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     {
         use lianwall_core::config::{ImageFit, VideoTransition};
         let config = state.get_config().await.video_engine;
-        let engine = {
-            let mut guard = state.engine.native.lock().await;
-            if guard.is_none() {
-                *guard = Some(Arc::new(crate::native::NativeEngine::with_updates(
-                    state.engine.native_updates.clone(),
-                )?));
-            }
-            guard.as_ref().unwrap().clone()
-        };
+        let engine = native_engine(state).await?;
         let stats = engine
             .show_video_with_options(
                 path,
@@ -410,15 +419,7 @@ async fn image(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     #[cfg(feature = "native-image")]
     {
         use lianwall_core::config::{ImageFit, ImageTransition};
-        let engine = {
-            let mut guard = state.engine.native.lock().await;
-            if guard.is_none() {
-                *guard = Some(Arc::new(crate::native::NativeEngine::with_updates(
-                    state.engine.native_updates.clone(),
-                )?));
-            }
-            guard.as_ref().unwrap().clone()
-        };
+        let engine = native_engine(state).await?;
         let stats = engine
             .show(
                 path,
