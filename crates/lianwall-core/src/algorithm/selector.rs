@@ -42,18 +42,36 @@ pub fn preview_next_with_config(
     space: &WallpaperSpace,
     selection: SelectionConfig,
 ) -> Option<usize> {
+    preview_next_matching(space, selection, |_| true)
+}
+
+/// Choose without mutating `space`, restricting candidates to indices matching `predicate`.
+///
+/// Applies the exact same golden-angle + clockwise-biased softmax + cooldown rules
+/// as [`preview_next_with_config`] within the matching subset.
+pub fn preview_next_matching<F>(
+    space: &WallpaperSpace,
+    selection: SelectionConfig,
+    mut predicate: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
     if space.is_empty() {
         return None;
     }
 
     let cooldown = calc_cooldown(space.len());
     // 先在非冷却候选中抽样；若为空，再从冷却队列中回退选择
-    let selected_idx = if let Some(idx) = choose_from_allowed(space, cooldown, selection) {
+    let selected_idx = if let Some(idx) =
+        choose_from_allowed(space, cooldown, selection, &mut predicate)
+    {
         idx
-    } else if let Some(idx) = choose_from_cooldown_fallback(space, selection, true) {
+    } else if let Some(idx) = choose_from_cooldown_fallback(space, selection, true, &mut predicate)
+    {
         idx
     } else {
-        choose_from_cooldown_fallback(space, selection, false)?
+        choose_from_cooldown_fallback(space, selection, false, &mut predicate)?
     };
 
     Some(selected_idx)
@@ -89,17 +107,22 @@ pub fn commit_selection(space: &mut WallpaperSpace, selected_idx: usize) -> Sele
     }
 }
 
-fn choose_from_allowed(
+fn choose_from_allowed<F>(
     space: &WallpaperSpace,
     cooldown: usize,
     selection: SelectionConfig,
-) -> Option<usize> {
+    predicate: &mut F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
     let candidates: Vec<usize> = space
         .items
         .iter()
         .enumerate()
         .filter(|(i, item)| {
             !item.locked
+                && predicate(*i)
                 && !space
                     .cooldown_queue
                     .iter()
@@ -112,17 +135,22 @@ fn choose_from_allowed(
     sample_biased_candidate(space, &candidates, selection)
 }
 
-fn choose_from_cooldown_fallback(
+fn choose_from_cooldown_fallback<F>(
     space: &WallpaperSpace,
     selection: SelectionConfig,
     exclude_current: bool,
-) -> Option<usize> {
+    predicate: &mut F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
     let candidates: Vec<usize> = space
         .cooldown_queue
         .iter()
         .copied()
         .filter(|&idx| idx < space.items.len())
         .filter(|&idx| !space.items[idx].locked)
+        .filter(|&idx| predicate(idx))
         .filter(|&idx| !exclude_current || Some(idx) != space.current_index)
         .collect();
 
@@ -349,6 +377,25 @@ mod tests {
         assert!(
             super::super::golden::angular_distance(pointer, left)
                 < super::super::golden::angular_distance(pointer, right)
+        );
+    }
+
+    #[test]
+    fn test_preview_next_matching_respects_subset_and_cooldown() {
+        let mut space = build_space(make_test_wallpapers(6), 42);
+        let first =
+            preview_next_matching(&space, SelectionConfig::default(), |idx| idx % 2 == 1).unwrap();
+        assert_eq!(first % 2, 1);
+        commit_selection(&mut space, first);
+
+        let second =
+            preview_next_matching(&space, SelectionConfig::default(), |idx| idx % 2 == 1).unwrap();
+        assert_eq!(second % 2, 1);
+        assert_ne!(second, first);
+
+        assert!(
+            preview_next_matching(&space, SelectionConfig::default(), |_| false).is_none(),
+            "empty subset must return None"
         );
     }
 }

@@ -29,12 +29,16 @@ pub enum Event {
         path: PathBuf,
         mode: WallMode,
         trigger: WallpaperTrigger,
+        output: Option<String>,
+        is_primary: bool,
     },
 
     /// 模式已变更
     ModeChanged {
         from: WallMode,
         to: WallMode,
+        output: Option<String>,
+        is_primary: bool,
     },
 
     /// 壁纸空间已更新

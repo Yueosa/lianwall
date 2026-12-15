@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 初始化共享状态
     let state = SharedState::init(config.clone()).await?;
-    if let Some(directory) = dirs::data_dir() {
+    if let Some(directory) = dirs::data_local_dir() {
         state
             .load_output_state(directory.join("lianwall/outputs.json"))
             .await;
@@ -252,11 +252,12 @@ async fn main() -> anyhow::Result<()> {
         .restore_path(video, legacy)
         .await
         .filter(|p| p.is_file());
-    state.seed_default_output(restore.clone()).await;
+    state.seed_startup(restore).await;
     let cmd_handle = tokio::spawn(async move {
-        command::run(state_clone, event_bus_clone, cmd_rx, restore).await;
+        command::run(state_clone, event_bus_clone, cmd_rx).await;
     });
 
+    let startup_handle = tokio::spawn(state.clone().run_startup(event_bus.clone()));
     let output_watch = tokio::spawn(state.clone().watch_outputs(event_bus.clone()));
 
     // Scheduler Task
@@ -270,9 +271,8 @@ async fn main() -> anyhow::Result<()> {
     // without restarting the daemon. Disabled monitoring never executes commands.
     let state_clone = Arc::clone(&state);
     let event_bus_clone = event_bus.clone();
-    let cmd_tx_clone = cmd_queue.sender();
     let gpu_handle = Some(tokio::spawn(async move {
-        scheduler::gpu_monitor(state_clone, event_bus_clone, cmd_tx_clone).await;
+        scheduler::gpu_monitor(state_clone, event_bus_clone).await;
     }));
 
     tracing::info!("All tasks started, daemon is ready");
@@ -328,6 +328,7 @@ async fn main() -> anyhow::Result<()> {
     // 触发关闭（通知所有 task）
     state.trigger_shutdown();
 
+    let _ = startup_handle.await;
     let _ = output_watch.await;
     lianwall_daemon::backend::shutdown_native(&state).await;
 

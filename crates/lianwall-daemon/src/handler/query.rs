@@ -7,8 +7,8 @@ use std::sync::Arc;
 use lianwall_core::config::WallMode;
 use lianwall_core::socket::{
     ConfigConstraints, ConfigKeyInfo, ConfigSnapshot, ErrorCode, ModeSchedule, PROTOCOL_VERSION,
-    Request, Response, RotationStatusInfo, SpaceSnapshot, StatusInfo, TimeRangeInfo,
-    TimeScheduleInfo, WallpaperPoint, WallpaperTimeSegment,
+    Request, Response, SpaceSnapshot, StatusInfo, TimeRangeInfo, TimeScheduleInfo, WallpaperPoint,
+    WallpaperTimeSegment,
 };
 use lianwall_core::wallpaper::{TimePoint, WallpaperSpace};
 
@@ -58,30 +58,20 @@ pub async fn handle_query(state: &Arc<SharedState>, request: Request) -> Respons
 
 /// 获取状态
 async fn get_status(state: &Arc<SharedState>) -> Response {
-    let mut engine = state.get_engine_state().await;
-    let mut preview_deadline = None;
-    if state.output_playback.enabled {
-        let output = crate::output_playback::OutputPlayback::default_output(state).await;
-        if let Response::OutputPlayback(status) = state.output_playback.status(&output).await {
-            preview_deadline = status.next_switch_secs;
-            let runtime = status.runtime;
-            engine.current = runtime.current;
-            engine.mode = runtime.media.unwrap_or(engine.mode);
-            engine.native_running = runtime.phase == lianwall_core::socket::NativePhase::Running;
-        }
-    }
+    let engine = state.get_engine_state().await;
+    let primary = state.outputs.primary_summary(state).await;
     let gpu_snapshot = state.get_gpu_snapshot().await;
     let time_points = state.get_time_points().await;
 
-    let mode = engine.mode;
+    let mode = primary.mode;
+    let current = primary.current;
     let summary = state.get_space_summary(mode).await;
 
-    let current_filename = engine
-        .current
+    let current_filename = current
         .as_ref()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()));
 
-    let engine_name = if engine.native_running {
+    let engine_name = if primary.active_engine == crate::output_playback::ActiveEngine::Native {
         "native"
     } else if engine.mpvpaper_running {
         "mpvpaper"
@@ -109,16 +99,11 @@ async fn get_status(state: &Arc<SharedState>) -> Response {
     let next_time_point = next_tp.map(|tp| format!("{:02}:{:02}", tp.hour, tp.minute));
     let time_points_count = time_points.len();
 
-    // 获取下次切换的剩余秒数（真实倒计时）
-    let next_switch_secs = if state.output_playback.enabled {
-        preview_deadline
-    } else {
-        state.next_switch_remaining_secs().await
-    };
+    let next_switch_secs = primary.next_switch_secs;
 
     Response::Status(StatusInfo {
         mode,
-        current: engine.current.clone(),
+        current,
         current_filename,
         engine: engine_name.to_string(),
         total_wallpapers: summary.total,
@@ -139,21 +124,7 @@ async fn get_status(state: &Arc<SharedState>) -> Response {
 
 /// 获取轮换暂停状态
 async fn get_rotation_status(state: &Arc<SharedState>) -> Response {
-    let mode = *state.engine.mode.read().await;
-    let saved = match mode {
-        WallMode::Video => *state.saved_video_interval.read().await,
-        WallMode::Image => *state.saved_image_interval.read().await,
-    };
-    let config = state.get_config().await;
-    let interval = match mode {
-        WallMode::Video => config.video_engine.interval,
-        WallMode::Image => config.image_engine.interval,
-    };
-    Response::RotationStatus(RotationStatusInfo {
-        paused: interval == 0,
-        mode,
-        saved_interval: saved,
-    })
+    Response::RotationStatus(state.outputs.rotation_status(state).await)
 }
 
 /// 获取配置
@@ -572,13 +543,21 @@ fn get_modifiable_keys() -> Vec<ConfigKeyInfo> {
                 pattern: None,
             }),
         },
+        // ==================== multi_output ====================
+        ConfigKeyInfo {
+            key: "multi_output.primary".to_string(),
+            value_type: "string".to_string(),
+            description: "主输出名称；留空自动沿用旧单输出配置或首个可用原生输出".to_string(),
+            default: serde_json::json!(""),
+            constraints: None,
+        },
     ]
 }
 
 /// 获取壁纸空间
 async fn get_space(state: &Arc<SharedState>, mode: Option<WallMode>) -> Response {
-    let engine = state.get_engine_state().await;
-    let mode = mode.unwrap_or(engine.mode);
+    let primary = state.outputs.primary_summary(state).await;
+    let mode = mode.unwrap_or(primary.mode);
 
     let space = if mode == WallMode::Video {
         state.get_video_space().await

@@ -21,6 +21,7 @@ mod r#struct;
 
 pub use golden::{GOLDEN_ANGLE, angular_distance, calc_cooldown};
 pub use selector::{
-    commit_selection, preview_next_with_config, select_next, select_next_with_config,
+    commit_selection, preview_next_matching, preview_next_with_config, select_next,
+    select_next_with_config,
 };
 pub use r#struct::{SelectOutput, SelectionConfig};

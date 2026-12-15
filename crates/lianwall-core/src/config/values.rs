@@ -123,6 +123,34 @@ pub fn set_value(config: &mut Config, key: &str, value: Value) -> Result<Value, 
         {
             return Err("Invalid log_level, expected: error/warn/info/debug/trace".into());
         }
+        "multi_output.primary" => {
+            let primary = candidate.multi_output.primary.trim();
+            if !primary.is_empty()
+                && (primary == "*" || primary.len() >= 128 || primary.contains([',', '\0']))
+            {
+                return Err(
+                    "multi_output.primary must be empty (auto) or a single valid output name"
+                        .into(),
+                );
+            }
+            candidate.multi_output.primary = primary.to_owned();
+        }
+        "multi_output.outputs" => {
+            for (name, output) in &candidate.multi_output.outputs {
+                if name.is_empty() || name == "*" || name.len() >= 128 || name.contains([',', '\0'])
+                {
+                    return Err(format!("Invalid multi_output output name: {name}"));
+                }
+                if let Some(secs) = output.interval_secs
+                    && secs != 0
+                    && !(10..=86400).contains(&secs)
+                {
+                    return Err(
+                        "output interval_secs must be 0 (paused) or between 10 and 86400".into(),
+                    );
+                }
+            }
+        }
         _ => {}
     }
     normalize_paths(&mut candidate);
@@ -188,6 +216,12 @@ mod tests {
             ("vram.check_interval", serde_json::json!(0)),
             ("algorithm.temperature", serde_json::json!(0)),
             ("daemon.log_level", serde_json::json!("invalid")),
+            ("multi_output.primary", serde_json::json!("*")),
+            ("multi_output.primary", serde_json::json!("DP-1,HDMI-A-1")),
+            (
+                "multi_output.outputs",
+                serde_json::json!({"HDMI-A-1": {"interval_secs": 5}}),
+            ),
             ("unknown.field", serde_json::json!(true)),
         ] {
             let mut config = config();

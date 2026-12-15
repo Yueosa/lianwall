@@ -1,7 +1,7 @@
 //! Tests the real renderer subprocess protocol without accessing a compositor.
 #![cfg(feature = "native-image")]
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -53,7 +53,7 @@ impl Drop for Worker {
 fn losing_and_replacing_one_renderer_leaves_the_other_responsive() {
     let mut primary = Worker::start("DP-test");
     let mut secondary = Worker::start("HDMI-test");
-    let status = serde_json::json!("Status");
+    let status = json!("Status");
     assert!(primary.request(status.clone()).get("Ok").is_some());
     assert!(secondary.request(status.clone()).get("Ok").is_some());
 
@@ -62,8 +62,28 @@ fn losing_and_replacing_one_renderer_leaves_the_other_responsive() {
     assert!(primary.request(status.clone()).get("Ok").is_some());
 
     let mut replacement = Worker::start("HDMI-test");
-    let failed = replacement.request(serde_json::json!({"Show": "/missing-file.png"}));
+    let failed = replacement.request(json!({
+        "Show": {
+            "path": "/missing-file.png",
+            "options": {"fit": 1, "duration_ms": 400, "fps": 60, "decode": 0}
+        }
+    }));
     assert!(failed["Err"].as_str().is_some(), "{failed}");
+
+    // Out-of-range options are validated cleanly without terminating the worker.
+    let invalid_options = replacement.request(json!({
+        "Show": {
+            "path": "/missing-file.mp4",
+            "options": {"fit": 0, "duration_ms": 9999, "fps": 60, "decode": 2}
+        }
+    }));
+    assert!(
+        invalid_options["Err"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("transition duration")),
+        "{invalid_options}"
+    );
+    assert!(replacement.request(json!("Hide")).get("Ok").is_some());
     assert!(replacement.request(status.clone()).get("Ok").is_some());
     assert!(primary.request(status).get("Ok").is_some());
 }

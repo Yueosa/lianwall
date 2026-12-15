@@ -222,43 +222,18 @@ async fn process_request(
         }
     };
 
-    let request = if state.output_playback.enabled {
-        use crate::output_playback::OutputPlayback;
-        match request {
-            Request::SetMode { mode } => Request::SetOutputMode {
-                output: OutputPlayback::default_output(state).await,
-                mode,
-            },
-            Request::SetWallpaper { path } => Request::SetOutputWallpaper {
-                output: OutputPlayback::default_output(state).await,
-                path,
-            },
-            Request::Prev { trigger_hint: None } => Request::PrevOutputWallpaper {
-                output: OutputPlayback::default_output(state).await,
-            },
-            Request::Next { trigger_hint: None } => Request::NextOutputWallpaper {
-                output: OutputPlayback::default_output(state).await,
-            },
-            request => request,
-        }
-    } else {
-        request
-    };
-
     tracing::debug!("Connection #{} request: {:?}", conn_state.id, request);
 
     // 根据请求类型分发
     let response: Option<Response> = match &request {
-        // Query: 直接读取状态
+        // Query: 直接读取状态（全部非阻塞）
         Request::Ping => Some(Response::Pong {
             uptime_secs: state.uptime_secs(),
             protocol_version: lianwall_core::socket::PROTOCOL_VERSION,
         }),
 
-        Request::GetStatus if !state.output_playback.enabled => {
-            Some(handler::handle_query(state, request).await)
-        }
-        Request::GetLogs { .. }
+        Request::GetStatus
+        | Request::GetLogs { .. }
         | Request::GetLibrary { .. }
         | Request::GetEngineInfo
         | Request::GetConfig { .. }
@@ -266,10 +241,9 @@ async fn process_request(
         | Request::GetTimeInfo
         | Request::GetRotationStatus => Some(handler::handle_query(state, request).await),
 
-        // Registry discovery can wait on a compositor. Keep this connection's
-        // reads/events responsive and preserve the usual tagged/legacy ordering.
-        Request::GetStatus
-        | Request::GetOutputs
+        // Registry discovery and per-output playback run in connection-owned tasks so
+        // independent outputs execute in parallel without blocking queries or events.
+        Request::GetOutputs
         | Request::TestVram { .. }
         | Request::SetOutputWallpaper { .. }
         | Request::SetOutputRotation { .. }
@@ -288,54 +262,53 @@ async fn process_request(
             let state = state.clone();
             let events = event_bus.clone();
             conn_state.pending_commands.spawn(async move {
+                use crate::output_playback::OutputAction;
+                use lianwall_core::socket::WallpaperTrigger;
                 let response = match request {
                     Request::SetOutputWallpaper { output, path } => {
                         state
-                            .output_playback
-                            .set(
+                            .outputs
+                            .execute_output(
                                 &state,
                                 &events,
                                 output,
-                                crate::output_playback::OutputAction::Set(path),
+                                OutputAction::Set(path, WallpaperTrigger::ManualSet),
                             )
                             .await
                     }
                     Request::SetOutputMode { output, mode } => {
                         state
-                            .output_playback
-                            .set(
+                            .outputs
+                            .execute_output(
                                 &state,
                                 &events,
                                 output,
-                                crate::output_playback::OutputAction::Mode(mode),
+                                OutputAction::Mode(mode, WallpaperTrigger::ModeSwitch),
                             )
                             .await
                     }
                     Request::StepAllOutputs { backwards } => {
-                        state
-                            .output_playback
-                            .step_all(&state, &events, backwards)
-                            .await
+                        state.outputs.step_all(&state, &events, backwards).await
                     }
                     Request::PrevOutputWallpaper { output } => {
                         state
-                            .output_playback
-                            .set(
+                            .outputs
+                            .execute_output(
                                 &state,
                                 &events,
                                 output,
-                                crate::output_playback::OutputAction::Prev,
+                                OutputAction::Prev(WallpaperTrigger::ManualPrev),
                             )
                             .await
                     }
                     Request::NextOutputWallpaper { output } => {
                         state
-                            .output_playback
-                            .set(
+                            .outputs
+                            .execute_output(
                                 &state,
                                 &events,
                                 output,
-                                crate::output_playback::OutputAction::Next,
+                                OutputAction::Next(WallpaperTrigger::ManualNext),
                             )
                             .await
                     }
@@ -344,13 +317,11 @@ async fn process_request(
                         interval_secs,
                     } => {
                         state
-                            .output_playback
-                            .set_rotation(&events, &output, interval_secs)
+                            .outputs
+                            .set_output_rotation(&state, &events, &output, interval_secs)
                             .await
                     }
-                    Request::GetOutputPlayback { output } => {
-                        state.output_playback.status(&output).await
-                    }
+                    Request::GetOutputPlayback { output } => state.outputs.status(&output).await,
                     _ => handler::handle_query(&state, request).await,
                 };
                 PendingResponse::new(id, legacy_order, response)
@@ -372,6 +343,7 @@ async fn process_request(
                             command: e.command.clone(),
                             mode: e.mode.clone(),
                             trigger: e.trigger.clone(),
+                            output: e.output.clone(),
                             timeout: e.timeout,
                             enabled: e.enabled,
                         })
@@ -652,7 +624,12 @@ fn event_to_response(event: &Event) -> Option<Response> {
             path,
             mode,
             trigger,
+            is_primary,
+            ..
         } => {
+            if !*is_primary {
+                return None;
+            }
             let filename = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
@@ -664,9 +641,19 @@ fn event_to_response(event: &Event) -> Option<Response> {
                 trigger: *trigger,
             }))
         }
-        Event::ModeChanged { from: _, to } => Some(Response::Event(SocketEvent::StatusChanged {
-            changes: vec![lianwall_core::socket::StatusChange::Mode(*to)],
-        })),
+        Event::ModeChanged {
+            from: _,
+            to,
+            is_primary,
+            ..
+        } => {
+            if !*is_primary {
+                return None;
+            }
+            Some(Response::Event(SocketEvent::StatusChanged {
+                changes: vec![lianwall_core::socket::StatusChange::Mode(*to)],
+            }))
+        }
         Event::SpaceUpdated {
             reason,
             mode,
@@ -932,6 +919,41 @@ mod tests {
         );
         legacy_task.abort();
         explicit_task.abort();
+    }
+
+    #[tokio::test]
+    async fn secondary_output_wallpaper_and_mode_events_do_not_leak_to_legacy_subscribers() {
+        let (mut client, bus, _commands, task) = fixture().await;
+        client.subscribe().await;
+        bus.publish(Event::WallpaperChanged {
+            path: "/secondary.png".into(),
+            mode: lianwall_core::config::WallMode::Image,
+            trigger: lianwall_core::socket::WallpaperTrigger::ManualSet,
+            output: Some("HDMI-A-1".into()),
+            is_primary: false,
+        });
+        bus.publish(Event::ModeChanged {
+            from: lianwall_core::config::WallMode::Video,
+            to: lianwall_core::config::WallMode::Image,
+            output: Some("HDMI-A-1".into()),
+            is_primary: false,
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), client.reader.next_line())
+                .await
+                .is_err()
+        );
+        bus.publish(Event::WallpaperChanged {
+            path: "/primary.mp4".into(),
+            mode: lianwall_core::config::WallMode::Video,
+            trigger: lianwall_core::socket::WallpaperTrigger::ManualNext,
+            output: Some("DP-1".into()),
+            is_primary: true,
+        });
+        let event = client.receive().await;
+        assert_eq!(event["payload"]["event"], "WallpaperChanged");
+        assert_eq!(event["payload"]["data"]["path"], "/primary.mp4");
+        task.abort();
     }
 
     struct Client {

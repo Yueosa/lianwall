@@ -183,4 +183,17 @@ pid_path = "/tmp/lianwall.pid"
 
 # 日志级别: error, warn, info, debug, trace
 log_level = "info"
+
+# === 多输出（原生引擎） ===
+[multi_output]
+# 主输出名称；留空时自动沿用旧配置中的单输出或首个可用原生输出
+# 省略 --output 的 CLI 命令和未指定 output 的旧 Hook 默认作用于主输出
+primary = ""
+
+# 按输出单独覆盖初始模式、轮换间隔、缩放或解码策略（可选）：
+# [multi_output.outputs.HDMI-A-1]
+# mode = "Image"
+# interval_secs = 90
+# fit = "crop"
+# decode = "auto"
 "#;

@@ -66,7 +66,7 @@ pub struct SpaceSummary {
 /// - **Prev**: cursor 后退一步，播放 entries[cursor]
 /// - **非导航触发（定时/模式切换等）**: 截断 cursor 之后的所有记录，追加新壁纸，cursor 指向末尾
 /// - **最大容量 100 条**: 超出时从前端移除最旧的记录
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PlaybackHistory {
     /// 历史记录列表
     entries: Vec<PathBuf>,
@@ -262,17 +262,15 @@ pub struct EngineSnapshot {
 pub struct AsyncEngineState {
     /// Separate opt-in stream; no GPU worker or process is created by subscribing.
     pub native_updates: broadcast::Sender<lianwall_core::socket::NativeRuntime>,
-    #[cfg(feature = "native-image")]
-    pub native: Mutex<Option<Arc<crate::native::NativeEngine>>>,
-    /// 当前模式
+    /// 主输出当前模式（由 OutputManager 同步投影）
     pub mode: RwLock<WallMode>,
-    /// 当前壁纸路径
+    /// 主输出当前壁纸路径（由 OutputManager 同步投影）
     pub current: RwLock<Option<PathBuf>>,
-    /// swww-daemon 进程
+    /// swww-daemon 进程（外部单屏兼容后端）
     pub swww_daemon: ManagedProcess,
     pub image_bin: RwLock<Option<String>>,
     pub owned_ipc: Mutex<Option<(PathBuf, u64, u64)>>,
-    /// mpvpaper 进程
+    /// mpvpaper 进程（外部单屏兼容后端）
     pub mpvpaper: ManagedProcess,
 }
 
@@ -281,8 +279,6 @@ impl AsyncEngineState {
     pub fn new(mode: WallMode) -> Self {
         Self {
             native_updates: broadcast::channel(64).0,
-            #[cfg(feature = "native-image")]
-            native: Mutex::new(None),
             mode: RwLock::new(mode),
             current: RwLock::new(None),
             swww_daemon: ManagedProcess::new("image-daemon"),
@@ -295,20 +291,7 @@ impl AsyncEngineState {
     /// 转换为快照（用于序列化）
     pub async fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
-            native_running: {
-                #[cfg(feature = "native-image")]
-                {
-                    self.native
-                        .lock()
-                        .await
-                        .as_ref()
-                        .is_some_and(|engine| engine.is_active())
-                }
-                #[cfg(not(feature = "native-image"))]
-                {
-                    false
-                }
-            },
+            native_running: false,
             mode: *self.mode.read().await,
             current: self.current.read().await.clone(),
             swww_daemon_running: self.swww_daemon.is_running().await,
@@ -320,7 +303,7 @@ impl AsyncEngineState {
 
 /// Daemon 共享状态
 pub struct SharedState {
-    pub(crate) output_playback: crate::output_playback::OutputPlayback,
+    pub(crate) outputs: crate::output_playback::OutputManager,
     pub logs: crate::logging::LogStore,
     pub vram_probe_permit: Arc<tokio::sync::Semaphore>,
     pub library: crate::library::LibraryStore,
@@ -349,20 +332,17 @@ pub struct SharedState {
     /// 时间关键点缓存（用于时间调度）
     pub time_points: RwLock<BTreeSet<TimePoint>>,
 
-    /// 浏览器式壁纸播放历史（支持前进/后退导航）
-    pub playback_history: RwLock<PlaybackHistory>,
-
-    /// 下次壁纸切换的时间点（用于 status 查询倒计时）
+    /// 主输出下次壁纸切换的时间点（由 OutputManager 同步投影，用于 status 查询倒计时）
     pub next_switch: RwLock<Option<Instant>>,
 
     /// 扫描的壁纸原始总数（过滤前），用于 status 显示
     /// (video_scanned, image_scanned)
     pub scanned_counts: RwLock<(usize, usize)>,
 
-    /// 暂停前保存的 video interval（Some = 视频模式暂停中，daemon 重启丢失）
+    /// 暂停前保存的 video interval（Some = 视频模式临时暂停中，防止无关 SetConfig 把 0 落盘）
     pub saved_video_interval: RwLock<Option<u64>>,
 
-    /// 暂停前保存的 image interval（Some = 图片模式暂停中，daemon 重启丢失）
+    /// 暂停前保存的 image interval（Some = 图片模式临时暂停中，防止无关 SetConfig 把 0 落盘）
     pub saved_image_interval: RwLock<Option<u64>>,
 
     /// Hook 管理器句柄（hook 系统初始化后设置）
@@ -378,15 +358,20 @@ pub struct SharedState {
 
 impl SharedState {
     pub async fn load_output_state(&self, path: PathBuf) {
-        self.output_playback.load(path).await;
+        let config = self.get_config().await;
+        self.outputs.load(&config, path).await;
     }
 
-    pub async fn seed_default_output(&self, path: Option<PathBuf>) {
-        self.output_playback.seed_default(self, path).await;
+    pub async fn seed_startup(&self, path: Option<PathBuf>) {
+        self.outputs.seed_startup(self, path).await;
+    }
+
+    pub async fn run_startup(self: Arc<Self>, events: crate::event::EventBus) {
+        self.outputs.run_startup(&self, &events).await;
     }
 
     pub async fn watch_outputs(self: Arc<Self>, events: crate::event::EventBus) {
-        self.output_playback.watch(&self, &events).await;
+        self.outputs.watch(&self, &events).await;
     }
 
     /// 初始化共享状态
@@ -417,13 +402,13 @@ impl SharedState {
             WallMode::Image => config.image_engine.interval,
         };
 
+        let outputs = crate::output_playback::OutputManager::new(&config);
+
         let state = Arc::new(Self {
             logs: crate::logging::LogStore::default(),
             vram_probe_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             library: crate::library::LibraryStore::default(),
-            output_playback: crate::output_playback::OutputPlayback::new(
-                config.multi_output.enabled,
-            ),
+            outputs,
             config: RwLock::new(config),
             video_space: RwLock::new(video_space),
             image_space: RwLock::new(image_space),
@@ -432,7 +417,6 @@ impl SharedState {
             gpu_snapshot: RwLock::new(GpuSnapshot::empty()),
             vram_override: RwLock::new(None),
             time_points: RwLock::new(BTreeSet::new()),
-            playback_history: RwLock::new(PlaybackHistory::new()),
             next_switch: RwLock::new(
                 (initial_interval > 0)
                     .then(|| Instant::now() + std::time::Duration::from_secs(initial_interval)),
@@ -564,6 +548,8 @@ impl SharedState {
     /// None means automatic rotation is paused; it has no countdown deadline.
     pub async fn set_next_switch(&self, instant: Option<Instant>) {
         *self.next_switch.write().await = instant;
+        let config = self.get_config().await;
+        self.outputs.set_primary_deadline(&config, instant).await;
     }
 }
 

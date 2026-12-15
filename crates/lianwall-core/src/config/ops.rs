@@ -232,4 +232,14 @@ mod tests {
         let config: Result<Config, _> = toml::from_str(DEFAULT_CONFIG_TOML);
         assert!(config.is_ok(), "Default config should parse successfully");
     }
+
+    #[test]
+    fn test_legacy_multi_output_enabled_field_is_accepted() {
+        let with_legacy = format!(
+            "{}\n[multi_output]\nenabled = true\nprimary = \"DP-1\"\n",
+            DEFAULT_CONFIG_TOML.split("# === 多输出").next().unwrap()
+        );
+        let config: Config = toml::from_str(&with_legacy).unwrap();
+        assert_eq!(config.multi_output.primary, "DP-1");
+    }
 }

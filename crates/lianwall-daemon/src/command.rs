@@ -90,61 +90,24 @@ pub async fn run(
     state: Arc<SharedState>,
     event_bus: EventBus,
     mut receiver: mpsc::Receiver<CommandMsg>,
-    restore: Option<std::path::PathBuf>,
 ) {
     tracing::info!("Command queue started");
 
     let mut shutdown = state.shutdown_receiver();
-    let next = Request::Next {
-        trigger_hint: Some(lianwall_core::socket::WallpaperTrigger::DaemonStart),
-    };
-    let mut startup = restore
-        .map(|path| Request::SetWallpaper { path })
-        .unwrap_or_else(|| next.clone());
-    let mut deadline = (!state.output_playback.enabled).then(tokio::time::Instant::now);
-    let mut retries = 0;
     while !state.is_shutting_down() {
         let msg = tokio::select! {
             biased;
             _ = shutdown.recv() => break,
-            message = receiver.recv() => match message { Some(message) => message, None => break },
-            _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
-                deadline = None;
-                let response = handler::handle_command(&state, &event_bus, startup.clone()).await;
-                if let Some(error) = response.error_message() {
-                    let transient = ["Wayland registry timed out", "Wayland output enumeration timed out", "Cannot connect to Wayland", "Wayland connection lost"]
-                        .iter().any(|reason| error.ends_with(reason));
-                    if transient && retries < 3 {
-                        let seconds = 1 << retries;
-                        retries += 1;
-                        tracing::warn!(%error, retries, seconds, "Retrying startup wallpaper after Wayland initialization failure");
-                        deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(seconds));
-                    } else if !transient && matches!(startup, Request::SetWallpaper { .. }) {
-                        startup = next.clone();
-                        deadline = Some(tokio::time::Instant::now());
-                    } else {
-                        tracing::warn!(%error, retries, "Startup wallpaper could not be applied");
-                    }
-                } else if retries > 0 {
-                    tracing::info!(retries, "Startup wallpaper recovered");
-                }
-                continue;
-            }
+            message = receiver.recv() => match message {
+                Some(message) => message,
+                None => break,
+            },
         };
         let CommandMsg {
             request,
             response_tx,
         } = msg;
 
-        if matches!(
-            request,
-            Request::Next { .. }
-                | Request::Prev { .. }
-                | Request::SetWallpaper { .. }
-                | Request::SetMode { .. }
-        ) {
-            deadline = None;
-        }
         tracing::debug!("Processing command: {:?}", request);
 
         // 处理命令
@@ -183,7 +146,7 @@ mod tests {
         let (queue, receiver) = CommandQueue::new(16);
 
         // 启动处理 task
-        tokio::spawn(run(state, event_bus, receiver, None));
+        tokio::spawn(run(state, event_bus, receiver));
 
         // 发送 Ping
         let response = queue.send(Request::Ping).await.unwrap();
@@ -209,7 +172,7 @@ mod tests {
         let (queue, receiver) = CommandQueue::new(4);
         // Trigger before run registers its receiver: the persistent shutdown flag matters.
         state.trigger_shutdown();
-        let task = tokio::spawn(run(state, EventBus::new(4), receiver, None));
+        let task = tokio::spawn(run(state, EventBus::new(4), receiver));
         tokio::time::timeout(std::time::Duration::from_secs(1), task)
             .await
             .unwrap()

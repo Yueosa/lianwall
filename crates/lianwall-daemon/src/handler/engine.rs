@@ -9,7 +9,8 @@ use lianwall_core::{
 pub async fn get_engine_info(state: &SharedState) -> Response {
     let config = state.get_config().await;
     let active = state.get_engine_state().await;
-    let active_backend = if active.native_running {
+    let primary = state.outputs.primary_summary(state).await;
+    let active_backend = if primary.active_engine == crate::output_playback::ActiveEngine::Native {
         "native".into()
     } else if active.mpvpaper_running {
         "mpvpaper".into()
@@ -25,7 +26,7 @@ pub async fn get_engine_info(state: &SharedState) -> Response {
         media: vec![WallMode::Image, WallMode::Video],
         decode_policies: vec![VideoDecode::Software, VideoDecode::Vulkan, VideoDecode::Auto],
         image_formats: native_formats(), crossfade: true, explicit_single_output: true,
-        note: "Experimental SDR single-output renderer. Compiled support is not a device/codec/Wayland capability probe; Vulkan support is checked when opening each video.".into(),
+        note: "Built-in SDR per-output renderer. Compiled support is not a device/codec/Wayland capability probe; Vulkan support is checked when opening each video.".into(),
     }];
     for (id, installed, media) in [
         (
@@ -39,19 +40,10 @@ pub async fn get_engine_info(state: &SharedState) -> Response {
             availability_basis: if installed { "executable" } else { "missing_executable" }.into(),
             media: vec![media], decode_policies: vec![], image_formats: vec![], crossfade: false,
             explicit_single_output: false,
-            note: "Executable discovery only; actual playback and driver support are not probed. External arguments retain their existing meaning.".into(),
+            note: "Executable discovery only (single-output compatibility backend); actual playback and driver support are not probed.".into(),
         });
     }
-    #[cfg(feature = "native-image")]
-    let native = state
-        .engine
-        .native
-        .lock()
-        .await
-        .as_ref()
-        .map(|engine| engine.runtime());
-    #[cfg(not(feature = "native-image"))]
-    let native = None;
+    let native = primary.runtime;
     Response::EngineInfo(EngineInfo {
         schema_version: 1,
         configured_image: config.image_engine.backend,
@@ -79,33 +71,9 @@ fn native_formats() -> Vec<String> {
 pub async fn get_outputs() -> Response {
     #[cfg(feature = "native-image")]
     {
-        // The blocking query retains the permit even if its client disconnects.
-        static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
-        let permit = match LIMIT
-            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone()
-            .try_acquire_owned()
-        {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Response::error(
-                    lianwall_core::socket::ErrorCode::EngineError,
-                    "Output discovery already in progress; retry shortly",
-                );
-            }
-        };
-        match tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            crate::outputs::discover()
-        })
-        .await
-        {
+        match crate::outputs::try_discover_async().await {
             Ok(snapshot) => Response::Outputs(snapshot),
-            Err(error) => Response::error(
-                lianwall_core::socket::ErrorCode::InternalError,
-                format!("Output discovery failed: {error}"),
-            ),
+            Err(error) => Response::error(lianwall_core::socket::ErrorCode::EngineError, error),
         }
     }
     #[cfg(not(feature = "native-image"))]
@@ -140,8 +108,14 @@ mod tests {
         let native = &info.backends[0];
         assert_eq!(native.available, cfg!(feature = "native-image"));
         assert!(native.explicit_single_output);
-        #[cfg(feature = "native-image")]
-        assert!(state.engine.native.lock().await.is_none());
+        assert!(
+            state
+                .outputs
+                .primary_summary(&state)
+                .await
+                .runtime
+                .is_none()
+        );
         let value = serde_json::to_value(Response::EngineInfo(info)).unwrap();
         assert_eq!(value["type"], "EngineInfo");
         assert!(value["payload"]["native"].is_null());

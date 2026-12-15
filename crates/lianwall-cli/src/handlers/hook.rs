@@ -75,6 +75,9 @@ fn handle_hook_list(fmt: &Formatter) -> Result<()> {
         if let Some(ref triggers) = hook.trigger {
             println!("    trigger: {}", triggers.join(", "));
         }
+        if let Some(ref outputs) = hook.output {
+            println!("    output: {}", outputs.join(", "));
+        }
         if hook.timeout != 10 {
             println!("    timeout: {}s", hook.timeout);
         }

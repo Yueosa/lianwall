@@ -219,3 +219,99 @@ pub fn handle_output_batch(fmt: &crate::output::Formatter, backwards: bool) -> R
     }
     Ok(())
 }
+
+pub fn handle_output_mode(
+    fmt: &crate::output::Formatter,
+    output: String,
+    mode: crate::commands::ModeArg,
+) -> Result<()> {
+    use lianwall_core::config::WallMode;
+    use lianwall_core::socket::{Request, Response};
+
+    let wall_mode: WallMode = mode.into();
+    let mut client = connect()?;
+    match client.request(Request::SetOutputMode {
+        output: output.clone(),
+        mode: wall_mode,
+    })? {
+        Response::Ok => {}
+        _ => {
+            return Err(HandlerError::Other(
+                "Unexpected output mode response".into(),
+            ));
+        }
+    }
+
+    let current = match client.request(Request::GetOutputPlayback {
+        output: output.clone(),
+    }) {
+        Ok(Response::OutputPlayback(status)) => status.runtime.current,
+        _ => None,
+    };
+
+    if fmt.is_json() {
+        let current_str = current.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let filename_str = current
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
+        println!(
+            "{}",
+            serde_json::json!({
+                "success": true,
+                "output": output,
+                "mode": format!("{:?}", wall_mode),
+                "current": current_str,
+                "current_filename": filename_str,
+            })
+        );
+        return Ok(());
+    }
+
+    let icon = match wall_mode {
+        WallMode::Video => fmt.icon_video(),
+        WallMode::Image => fmt.icon_image(),
+    };
+    if let Some(ref path) = current {
+        let filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        fmt.print_success(&format!(
+            "{output}: set mode to {} {:?}, now playing: {}",
+            icon, wall_mode, filename
+        ));
+    } else {
+        fmt.print_success(&format!("{output}: set mode to {} {:?}", icon, wall_mode));
+    }
+    Ok(())
+}
+
+pub fn handle_output_switch(fmt: &crate::output::Formatter, output: String) -> Result<()> {
+    use lianwall_core::config::WallMode;
+    use lianwall_core::socket::{ErrorCode, Request, Response};
+
+    let mut client = connect()?;
+    let current_mode = match client.request(Request::GetOutputPlayback {
+        output: output.clone(),
+    }) {
+        Ok(Response::OutputPlayback(status)) => match status.runtime.media {
+            Some(mode) => mode,
+            None => client.status()?.mode,
+        },
+        Err(ClientError::DaemonError {
+            code: ErrorCode::NotFound,
+            ..
+        }) => client.status()?.mode,
+        Err(error) => return Err(error.into()),
+        _ => {
+            return Err(HandlerError::Other(
+                "Unexpected output playback response".into(),
+            ));
+        }
+    };
+    let next_mode = match current_mode {
+        WallMode::Video => crate::commands::ModeArg::Image,
+        WallMode::Image => crate::commands::ModeArg::Video,
+    };
+    handle_output_mode(fmt, output, next_mode)
+}

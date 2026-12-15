@@ -114,11 +114,8 @@ fn has_option(arguments: &[String], name: &str) -> bool {
         .any(|argument| argument.trim_start_matches('-').split('=').next() == Some(name))
 }
 
-async fn video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
+async fn external_video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     let config = state.get_config().await.video_engine;
-    if config.backend == lianwall_core::config::VideoBackend::Native {
-        return native_video(state, path).await;
-    }
     if config.mpvpaper_args.iter().any(|arg| {
         arg == "--fork"
             || (!arg.starts_with("--") && arg.starts_with('-') && arg[1..].contains('f'))
@@ -181,7 +178,6 @@ async fn video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
             && state.engine.mpvpaper.is_running().await
             && crate::ipc::loadfile(&config.ipc_socket, path).await.is_ok()
         {
-            hide_native(state).await;
             state.engine.swww_daemon.kill().await;
             return Ok(());
         }
@@ -244,67 +240,8 @@ async fn video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
     if persistent_socket.is_none() {
         cleanup_ipc(state).await;
     }
-    hide_native(state).await;
     state.engine.swww_daemon.kill().await;
     Ok(())
-}
-
-#[cfg(feature = "native-image")]
-async fn native_engine(state: &SharedState) -> anyhow::Result<Arc<crate::native::NativeEngine>> {
-    let mut slot = state.engine.native.lock().await;
-    if let Some(engine) = slot.as_ref() {
-        if engine.is_alive() {
-            return Ok(engine.clone());
-        }
-        tracing::info!("Joining stopped native media worker before recreating it");
-        engine.shutdown().await;
-    }
-    let engine = Arc::new(crate::native::NativeEngine::with_updates(
-        state.engine.native_updates.clone(),
-    )?);
-    *slot = Some(engine.clone());
-    Ok(engine)
-}
-
-async fn native_video(state: &SharedState, path: &Path) -> anyhow::Result<()> {
-    #[cfg(not(feature = "native-image"))]
-    {
-        let _ = (state, path);
-        bail!(
-            "Native video support is not compiled in; use --features native-image or select video_engine.backend=mpvpaper"
-        );
-    }
-    #[cfg(feature = "native-image")]
-    {
-        use lianwall_core::config::{ImageFit, VideoTransition};
-        let config = state.get_config().await.video_engine;
-        let engine = native_engine(state).await?;
-        let stats = engine
-            .show_video_with_options(
-                path,
-                &config.display,
-                crate::native::Options {
-                    fit: i32::from(config.fit == ImageFit::Fit),
-                    duration_ms: if config.transition == VideoTransition::None {
-                        0
-                    } else {
-                        i32::try_from(config.transition_ms)?
-                    },
-                    fps: i32::try_from(config.transition_fps)?,
-                },
-                match config.decode {
-                    lianwall_core::config::VideoDecode::Software => 0,
-                    lianwall_core::config::VideoDecode::Vulkan => 1,
-                    lianwall_core::config::VideoDecode::Auto => 2,
-                },
-            )
-            .await?;
-        tracing::debug!(?stats, "Native video first frame presented");
-        state.engine.swww_daemon.kill().await;
-        state.engine.mpvpaper.kill().await;
-        cleanup_ipc(state).await;
-        Ok(())
-    }
 }
 
 async fn external_image(state: &SharedState, path: &Path) -> anyhow::Result<()> {
@@ -386,74 +323,27 @@ async fn external_image(state: &SharedState, path: &Path) -> anyhow::Result<()> 
         state.engine.swww_daemon.set(process).await;
         *state.engine.image_bin.write().await = Some(bin);
     }
-    hide_native(state).await;
     state.engine.mpvpaper.kill().await;
     cleanup_ipc(state).await;
     Ok(())
 }
 
-async fn hide_native(state: &SharedState) {
-    #[cfg(not(feature = "native-image"))]
-    let _ = state;
-    #[cfg(feature = "native-image")]
-    {
-        let native = state.engine.native.lock().await.as_ref().cloned();
-        if let Some(engine) = native
-            && let Err(error) = engine.hide().await
-        {
-            tracing::debug!(%error, "Native renderer already stopped");
-        }
-    }
-}
-
-async fn image(state: &SharedState, path: &Path) -> anyhow::Result<()> {
-    use lianwall_core::config::ImageBackend;
-    let config = state.get_config().await.image_engine;
-    if config.backend == ImageBackend::Awww {
-        return external_image(state, path).await;
-    }
-    #[cfg(not(feature = "native-image"))]
-    bail!(
-        "Native image support is not compiled in; build lianwalld with --features native-image or select image_engine.backend=awww"
-    );
-    #[cfg(feature = "native-image")]
-    {
-        use lianwall_core::config::{ImageFit, ImageTransition};
-        let engine = native_engine(state).await?;
-        let stats = engine
-            .show(
-                path,
-                &config.outputs,
-                crate::native::Options {
-                    fit: i32::from(config.fit == ImageFit::Fit),
-                    duration_ms: if config.transition == ImageTransition::None {
-                        0
-                    } else {
-                        i32::try_from(config.transition_ms)?
-                    },
-                    fps: i32::try_from(config.transition_fps)?,
-                },
-            )
-            .await?;
-        tracing::debug!(?stats, "Native image submitted");
-        state.engine.swww_daemon.kill().await;
-        state.engine.mpvpaper.kill().await;
-        cleanup_ipc(state).await;
-        Ok(())
-    }
+pub async fn stop_external(state: &SharedState) {
+    state.engine.swww_daemon.kill().await;
+    state.engine.mpvpaper.kill().await;
+    cleanup_ipc(state).await;
 }
 
 pub async fn shutdown_native(state: &SharedState) {
-    state.output_playback.shutdown().await;
-    #[cfg(not(feature = "native-image"))]
-    let _ = state;
-    #[cfg(feature = "native-image")]
-    if let Some(engine) = state.engine.native.lock().await.take() {
-        engine.shutdown().await;
-    }
+    state.outputs.shutdown().await;
 }
 
-pub async fn apply(state: &SharedState, path: &Path, mode: WallMode) -> anyhow::Result<()> {
+/// Apply wallpaper via the single-output external compatibility backend (`mpvpaper` / `awww`).
+pub async fn apply_external(
+    state: &SharedState,
+    path: &Path,
+    mode: WallMode,
+) -> anyhow::Result<()> {
     let path = path
         .canonicalize()
         .with_context(|| format!("Wallpaper file is unavailable: {}", path.display()))?;
@@ -461,8 +351,8 @@ pub async fn apply(state: &SharedState, path: &Path, mode: WallMode) -> anyhow::
         bail!("Wallpaper path is not a regular file: {}", path.display());
     }
     match mode {
-        WallMode::Video => video(state, &path).await,
-        WallMode::Image => image(state, &path).await,
+        WallMode::Video => external_video(state, &path).await,
+        WallMode::Image => external_image(state, &path).await,
     }
 }
 

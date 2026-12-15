@@ -88,30 +88,56 @@ fn start_job(running: &mut JoinSet<()>, job: Job) {
     });
 }
 
-fn matches(
-    entry: &HookEntry,
+struct HookContext {
     event: HookEvent,
-    env: &[(String, String)],
-    mode: Option<&str>,
-) -> bool {
-    entry.enabled
-        && entry.on == event
-        && entry
-            .mode
-            .as_deref()
-            .is_none_or(|filter| Some(filter) == mode)
-        && entry.trigger.as_ref().is_none_or(|triggers| {
-            env.iter()
-                .find(|(key, _)| key == "LIANWALL_TRIGGER")
-                .is_some_and(|(_, trigger)| triggers.contains(trigger))
-        })
+    env: Vec<(String, String)>,
+    mode: Option<String>,
+    output: Option<String>,
+    is_primary: bool,
+    output_scoped: bool,
+}
+
+fn matches(entry: &HookEntry, ctx: &HookContext) -> bool {
+    if !entry.enabled || entry.on != ctx.event {
+        return false;
+    }
+    if entry
+        .mode
+        .as_deref()
+        .is_some_and(|filter| Some(filter) != ctx.mode.as_deref())
+    {
+        return false;
+    }
+    if !entry.trigger.as_ref().is_none_or(|triggers| {
+        ctx.env
+            .iter()
+            .find(|(key, _)| key == "LIANWALL_TRIGGER")
+            .is_some_and(|(_, trigger)| triggers.contains(trigger))
+    }) {
+        return false;
+    }
+    if ctx.output_scoped {
+        match &entry.output {
+            // Legacy rules omitting `output` only fire on the primary output.
+            None => ctx.is_primary,
+            Some(filters) => {
+                filters.iter().any(|f| f == "*")
+                    || ctx
+                        .output
+                        .as_deref()
+                        .is_some_and(|output| filters.iter().any(|f| f == output))
+            }
+        }
+    } else {
+        true
+    }
 }
 
 pub fn spawn(event_bus: &EventBus) -> HookHandle {
     spawn_with_config(event_bus, hook::load_or_create_hooks())
 }
 
-fn spawn_with_config(event_bus: &EventBus, config: HookConfig) -> HookHandle {
+pub fn spawn_with_config(event_bus: &EventBus, config: HookConfig) -> HookHandle {
     let max_concurrent = config.max_concurrent.max(1);
     let max_pending = config.max_pending;
     let hooks = Arc::new(RwLock::new(config.hook));
@@ -149,10 +175,10 @@ fn spawn_with_config(event_bus: &EventBus, config: HookConfig) -> HookHandle {
                 result = receiver.recv() => match result {
                     // Cleanup is explicitly owned by shutdown(), never scheduled twice from the bus.
                     Ok(Event::ShuttingDown) => {}
-                    Ok(event) => if let Some((event, env, mode)) = map_event(&event) {
+                    Ok(event) => if let Some(ctx) = map_event(&event) {
                         for entry in hooks.read().await.iter() {
-                            if !matches(entry, event, &env, mode.as_deref()) { continue; }
-                            let job = Job { entry: entry.clone(), env: env.clone() };
+                            if !matches(entry, &ctx) { continue; }
+                            let job = Job { entry: entry.clone(), env: ctx.env.clone() };
                             if running.len() < max_concurrent && pending.is_empty() {
                                 start_job(&mut running, job);
                             } else if pending.len() < max_pending {
@@ -185,9 +211,15 @@ fn spawn_with_config(event_bus: &EventBus, config: HookConfig) -> HookHandle {
 
 async fn run_shutdown_hooks(entries: Vec<HookEntry>, concurrency: usize, budget: Duration) {
     let run = async {
-        let mut pending = entries
-            .into_iter()
-            .filter(|entry| matches(entry, HookEvent::DaemonShutdown, &[], None));
+        let ctx = HookContext {
+            event: HookEvent::DaemonShutdown,
+            env: vec![],
+            mode: None,
+            output: None,
+            is_primary: true,
+            output_scoped: false,
+        };
+        let mut pending = entries.into_iter().filter(|entry| matches(entry, &ctx));
         let mut running = JoinSet::new();
         loop {
             while running.len() < concurrency {
@@ -214,11 +246,9 @@ async fn run_shutdown_hooks(entries: Vec<HookEntry>, concurrency: usize, budget:
     }
 }
 
-/// 将内部事件映射到 (HookEvent, 环境变量, 模式提示)
+/// 将内部事件映射到 HookContext
 ///
 /// 返回 None 表示该事件不触发任何 hook。
-type HookContext = (HookEvent, Vec<(String, String)>, Option<String>);
-
 fn map_event(event: &Event) -> Option<HookContext> {
     let mut env = vec![];
 
@@ -228,6 +258,8 @@ fn map_event(event: &Event) -> Option<HookContext> {
             path,
             mode,
             trigger,
+            output,
+            is_primary,
         } => {
             let mode_str = match mode {
                 WallMode::Video => "video",
@@ -247,11 +279,26 @@ fn map_event(event: &Event) -> Option<HookContext> {
             env.push(("LIANWALL_FILENAME".into(), filename));
             env.push(("LIANWALL_MODE".into(), mode_str.to_string()));
             env.push(("LIANWALL_TRIGGER".into(), trigger_str));
+            if let Some(name) = output {
+                env.push(("LIANWALL_OUTPUT".into(), name.clone()));
+            }
 
-            Some((HookEvent::WallpaperChanged, env, Some(mode_str.to_string())))
+            Some(HookContext {
+                event: HookEvent::WallpaperChanged,
+                env,
+                mode: Some(mode_str.to_string()),
+                output: output.clone(),
+                is_primary: *is_primary,
+                output_scoped: true,
+            })
         }
 
-        Event::ModeChanged { from, to } => {
+        Event::ModeChanged {
+            from,
+            to,
+            output,
+            is_primary,
+        } => {
             let from_str = match from {
                 WallMode::Video => "video",
                 WallMode::Image => "image",
@@ -264,8 +311,18 @@ fn map_event(event: &Event) -> Option<HookContext> {
             env.push(("LIANWALL_EVENT".into(), "mode_changed".into()));
             env.push(("LIANWALL_MODE_FROM".into(), from_str.to_string()));
             env.push(("LIANWALL_MODE_TO".into(), to_str.to_string()));
+            if let Some(name) = output {
+                env.push(("LIANWALL_OUTPUT".into(), name.clone()));
+            }
 
-            Some((HookEvent::ModeChanged, env, Some(to_str.to_string())))
+            Some(HookContext {
+                event: HookEvent::ModeChanged,
+                env,
+                mode: Some(to_str.to_string()),
+                output: output.clone(),
+                is_primary: *is_primary,
+                output_scoped: true,
+            })
         }
 
         Event::SpaceUpdated {
@@ -291,14 +348,28 @@ fn map_event(event: &Event) -> Option<HookContext> {
             env.push(("LIANWALL_TOTAL".into(), total.to_string()));
             env.push(("LIANWALL_AVAILABLE".into(), available.to_string()));
 
-            Some((HookEvent::SpaceUpdated, env, Some(mode_str.to_string())))
+            Some(HookContext {
+                event: HookEvent::SpaceUpdated,
+                env,
+                mode: Some(mode_str.to_string()),
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         Event::ConfigChanged { key, .. } => {
             env.push(("LIANWALL_EVENT".into(), "config_changed".into()));
             env.push(("LIANWALL_CONFIG_KEY".into(), key.clone()));
 
-            Some((HookEvent::ConfigChanged, env, None))
+            Some(HookContext {
+                event: HookEvent::ConfigChanged,
+                env,
+                mode: None,
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         Event::GpuStateUpdated { action, vram_info } => {
@@ -317,7 +388,14 @@ fn map_event(event: &Event) -> Option<HookContext> {
             env.push(("LIANWALL_VRAM_USED_MB".into(), used_mb.to_string()));
             env.push(("LIANWALL_VRAM_FREE_PCT".into(), format!("{:.1}", free_pct)));
 
-            Some((HookEvent::VramChanged, env, None))
+            Some(HookContext {
+                event: HookEvent::VramChanged,
+                env,
+                mode: None,
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         Event::TimePointReached { time, next_time } => {
@@ -328,20 +406,41 @@ fn map_event(event: &Event) -> Option<HookContext> {
                 next_time.clone().unwrap_or_default(),
             ));
 
-            Some((HookEvent::TimePointReached, env, None))
+            Some(HookContext {
+                event: HookEvent::TimePointReached,
+                env,
+                mode: None,
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         Event::Error { message } => {
             env.push(("LIANWALL_EVENT".into(), "error".into()));
             env.push(("LIANWALL_ERROR_MSG".into(), message.clone()));
 
-            Some((HookEvent::Error, env, None))
+            Some(HookContext {
+                event: HookEvent::Error,
+                env,
+                mode: None,
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         Event::ShuttingDown => {
             env.push(("LIANWALL_EVENT".into(), "daemon_shutdown".into()));
 
-            Some((HookEvent::DaemonShutdown, env, None))
+            Some(HookContext {
+                event: HookEvent::DaemonShutdown,
+                env,
+                mode: None,
+                output: None,
+                is_primary: true,
+                output_scoped: false,
+            })
         }
 
         // 内部事件，不触发 hook
@@ -362,6 +461,7 @@ mod tests {
             command,
             mode: None,
             trigger: None,
+            output: None,
             timeout: 10,
             enabled: true,
         }
@@ -386,6 +486,8 @@ mod tests {
                 path: "/test.jpg".into(),
                 mode: WallMode::Image,
                 trigger: lianwall_core::socket::WallpaperTrigger::ManualNext,
+                output: Some("DP-1".into()),
+                is_primary: true,
             });
         }
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -447,25 +549,64 @@ mod tests {
         let mut entry = entry(HookEvent::WallpaperChanged, ":".into());
         entry.mode = Some("image".into());
         entry.trigger = Some(vec!["manual_next".into()]);
-        let env = vec![("LIANWALL_TRIGGER".into(), "manual_next".into())];
+        let make_ctx =
+            |mode: Option<&str>, trigger: Option<&str>, output: Option<&str>, is_primary: bool| {
+                let mut env = vec![];
+                if let Some(t) = trigger {
+                    env.push(("LIANWALL_TRIGGER".into(), t.into()));
+                }
+                if let Some(o) = output {
+                    env.push(("LIANWALL_OUTPUT".into(), o.into()));
+                }
+                HookContext {
+                    event: HookEvent::WallpaperChanged,
+                    env,
+                    mode: mode.map(str::to_owned),
+                    output: output.map(str::to_owned),
+                    is_primary,
+                    output_scoped: true,
+                }
+            };
         assert!(matches(
             &entry,
-            HookEvent::WallpaperChanged,
-            &env,
-            Some("image")
+            &make_ctx(Some("image"), Some("manual_next"), Some("DP-1"), true)
         ));
         assert!(!matches(
             &entry,
-            HookEvent::WallpaperChanged,
-            &env,
-            Some("video")
+            &make_ctx(Some("video"), Some("manual_next"), Some("DP-1"), true)
         ));
         assert!(!matches(
             &entry,
-            HookEvent::WallpaperChanged,
-            &[],
-            Some("image")
+            &make_ctx(Some("image"), None, Some("DP-1"), true)
         ));
-        assert!(!matches(&entry, HookEvent::WallpaperChanged, &env, None));
+        assert!(!matches(
+            &entry,
+            &make_ctx(None, Some("manual_next"), Some("DP-1"), true)
+        ));
+        // Omitted `output` must NOT fire on secondary outputs.
+        assert!(!matches(
+            &entry,
+            &make_ctx(Some("image"), Some("manual_next"), Some("HDMI-A-1"), false)
+        ));
+        // Explicit secondary output filter fires only on matching output.
+        entry.output = Some(vec!["HDMI-A-1".into()]);
+        assert!(matches(
+            &entry,
+            &make_ctx(Some("image"), Some("manual_next"), Some("HDMI-A-1"), false)
+        ));
+        assert!(!matches(
+            &entry,
+            &make_ctx(Some("image"), Some("manual_next"), Some("DP-1"), true)
+        ));
+        // Wildcard matches every output.
+        entry.output = Some(vec!["*".into()]);
+        assert!(matches(
+            &entry,
+            &make_ctx(Some("image"), Some("manual_next"), Some("DP-1"), true)
+        ));
+        assert!(matches(
+            &entry,
+            &make_ctx(Some("image"), Some("manual_next"), Some("HDMI-A-1"), false)
+        ));
     }
 }

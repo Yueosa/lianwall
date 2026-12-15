@@ -1029,6 +1029,9 @@ pub struct HookInfo {
     /// 触发原因过滤
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Vec<String>>,
+    /// 输出过滤（省略表示仅主输出）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Vec<String>>,
     /// 超时秒数
     pub timeout: u64,
     /// 是否启用

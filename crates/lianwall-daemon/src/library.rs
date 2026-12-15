@@ -26,7 +26,8 @@ struct Inner {
     last_played: LastPlayed,
     schedules: BTreeMap<PathBuf, Vec<String>>,
     entries: BTreeMap<PathBuf, LibraryEntry>,
-    active: Option<(PathBuf, Instant)>,
+    /// Active wallpaper and start timestamp per output name.
+    active: BTreeMap<String, (PathBuf, Instant)>,
     revision: u64,
     file: Option<PathBuf>,
     /// An unreadable/unknown file is never overwritten automatically.
@@ -48,7 +49,7 @@ impl Default for LibraryStore {
                 schedules: BTreeMap::new(),
                 geometry: BTreeMap::new(),
                 entries: BTreeMap::new(),
-                active: None,
+                active: BTreeMap::new(),
                 revision: 0,
                 file: None,
                 load_error: None,
@@ -152,6 +153,14 @@ impl LibraryStore {
         self.0.lock().await.geometry.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn set_geometry_for_test(
+        &self,
+        entries: impl IntoIterator<Item = (PathBuf, lianwall_core::socket::MediaGeometry)>,
+    ) {
+        self.0.lock().await.geometry = entries.into_iter().collect();
+    }
+
     pub async fn restore_path(&self, video: bool, legacy: Option<&Path>) -> Option<PathBuf> {
         let inner = self.0.lock().await;
         let saved = if video {
@@ -171,19 +180,25 @@ impl LibraryStore {
         })
     }
     pub async fn activate(&self, path: &Path) {
+        self.activate_for_output("default", path, true).await;
+    }
+
+    pub async fn activate_for_output(&self, output: &str, path: &Path, is_primary: bool) {
         let mut inner = self.0.lock().await;
         if inner
             .active
-            .as_ref()
+            .get(output)
             .is_some_and(|(active, _)| active == path)
         {
             return;
         }
-        settle(&mut inner);
-        if lianwall_core::wallpaper::is_video_path(path) {
-            inner.last_played.video = Some(path.to_owned());
-        } else {
-            inner.last_played.image = Some(path.to_owned());
+        settle_output(&mut inner, output);
+        if is_primary {
+            if lianwall_core::wallpaper::is_video_path(path) {
+                inner.last_played.video = Some(path.to_owned());
+            } else {
+                inner.last_played.image = Some(path.to_owned());
+            }
         }
         let entry = inner
             .entries
@@ -195,8 +210,20 @@ impl LibraryStore {
             });
         entry.play_count = entry.play_count.saturating_add(1);
         entry.last_used = Some(now());
-        inner.active = Some((path.to_owned(), Instant::now()));
+        inner
+            .active
+            .insert(output.to_owned(), (path.to_owned(), Instant::now()));
         inner.revision = inner.revision.saturating_add(1);
+        persist(&mut inner).await;
+    }
+
+    pub async fn deactivate_output(&self, output: &str) {
+        let mut inner = self.0.lock().await;
+        if !inner.active.contains_key(output) {
+            return;
+        }
+        settle_output(&mut inner, output);
+        inner.active.remove(output);
         persist(&mut inner).await;
     }
     pub async fn favorite(&self, path: &Path, favorite: bool) -> Result<(), String> {
@@ -234,7 +261,7 @@ impl LibraryStore {
                     .get(&entry.path)
                     .cloned()
                     .unwrap_or_default();
-                if let Some((path, started)) = &inner.active {
+                for (path, started) in inner.active.values() {
                     if path == &entry.path {
                         entry.display_seconds = entry
                             .display_seconds
@@ -259,15 +286,15 @@ impl LibraryStore {
     }
     pub async fn checkpoint(&self) {
         let mut inner = self.0.lock().await;
-        if inner.active.is_none() && inner.write_error.is_none() {
+        if inner.active.is_empty() && inner.write_error.is_none() {
             return;
         }
-        settle(&mut inner);
+        settle_all(&mut inner);
         persist(&mut inner).await;
     }
 }
-fn settle(inner: &mut Inner) {
-    if let Some((path, started)) = &mut inner.active {
+fn settle_output(inner: &mut Inner, output: &str) {
+    if let Some((path, started)) = inner.active.get_mut(output) {
         let seconds = started.elapsed().as_secs();
         if let Some(entry) = inner.entries.get_mut(path) {
             entry.display_seconds = entry.display_seconds.saturating_add(seconds);
@@ -276,13 +303,20 @@ fn settle(inner: &mut Inner) {
         *started += std::time::Duration::from_secs(seconds);
     }
 }
+fn settle_all(inner: &mut Inner) {
+    for (path, started) in inner.active.values_mut() {
+        let seconds = started.elapsed().as_secs();
+        if let Some(entry) = inner.entries.get_mut(path) {
+            entry.display_seconds = entry.display_seconds.saturating_add(seconds);
+        }
+        *started += std::time::Duration::from_secs(seconds);
+    }
+}
 async fn persist(inner: &mut Inner) -> Option<String> {
     if let Some(error) = &inner.load_error {
         return Some(error.clone());
     }
-    let Some(path) = inner.file.clone() else {
-        return None;
-    };
+    let path = inner.file.clone()?;
     let data = FileData {
         schema_version: 1,
         last_played: inner.last_played.clone(),
@@ -348,7 +382,7 @@ mod tests {
         store.activate(Path::new("/wall.jpg")).await;
         {
             let mut inner = store.0.lock().await;
-            inner.active.as_mut().unwrap().1 -= std::time::Duration::from_secs(5);
+            inner.active.get_mut("default").unwrap().1 -= std::time::Duration::from_secs(5);
         }
         store.checkpoint().await;
         let restored = LibraryStore::default();
@@ -357,7 +391,43 @@ mod tests {
         assert!(snapshot.entries[0].favorite);
         assert_eq!(snapshot.entries[0].play_count, 1);
         assert_eq!(snapshot.entries[0].display_seconds, 5);
-        assert!(restored.0.lock().await.active.is_none());
+        assert!(restored.0.lock().await.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_output_tracks_independent_residency_and_settles_on_detach() {
+        let store = LibraryStore::default();
+        let main_wall = PathBuf::from("/main.mp4");
+        let side_wall = PathBuf::from("/side.png");
+        store.activate_for_output("DP-1", &main_wall, true).await;
+        store
+            .activate_for_output("HDMI-A-1", &side_wall, false)
+            .await;
+        {
+            let mut inner = store.0.lock().await;
+            inner.active.get_mut("DP-1").unwrap().1 -= std::time::Duration::from_secs(10);
+            inner.active.get_mut("HDMI-A-1").unwrap().1 -= std::time::Duration::from_secs(4);
+        }
+        // Detaching secondary settles its residency without touching primary.
+        store.deactivate_output("HDMI-A-1").await;
+        let snapshot = store.snapshot(0, 128).await;
+        let main_entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path == main_wall)
+            .unwrap();
+        let side_entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.path == side_wall)
+            .unwrap();
+        assert_eq!(main_entry.play_count, 1);
+        assert!(main_entry.display_seconds >= 10);
+        assert_eq!(side_entry.play_count, 1);
+        assert_eq!(side_entry.display_seconds, 4);
+        // Primary last_played was recorded, secondary did not overwrite image last_played.
+        assert_eq!(store.restore_path(true, None).await, Some(main_wall));
+        assert_eq!(store.restore_path(false, None).await, Some(side_wall));
     }
     #[tokio::test]
     async fn test_corrupt_or_future_index_is_never_overwritten() {

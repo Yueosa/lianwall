@@ -48,6 +48,7 @@ lianwall hook list
 | `command` | `string` | **必填** | 通过 `sh -c` 执行的 Shell 命令，支持环境变量 |
 | `mode` | `"video" \| "image"` | 不限制 | 模式过滤，仅对 `wallpaper_changed` / `mode_changed` / `space_updated` 有效 |
 | `trigger` | `string[]` | 不限制 | [触发原因过滤](#trigger-过滤值)，仅对 `wallpaper_changed` 有效 |
+| `output` | `string \| string[]` | 仅主输出 | 输出名称过滤（支持单个字符串、数组或 `"*"` 匹配全部输出），仅对 `wallpaper_changed` / `mode_changed` 有效；省略时仅主输出触发 |
 | `timeout` | `int` | `10` | 超时秒数，超时后进程被强制终止 |
 | `enabled` | `bool` | `true` | 是否启用 |
 
@@ -68,6 +69,7 @@ lianwall hook list
 | `LIANWALL_FILENAME` | 壁纸文件名 | `forest.mp4` |
 | `LIANWALL_MODE` | 当前模式 | `video` 或 `image` |
 | `LIANWALL_TRIGGER` | 触发原因 | `scheduled`、`manual_next` 等（见下方） |
+| `LIANWALL_OUTPUT` | 触发该事件的输出名（外部通配后端时为空） | `DP-1`、`HDMI-A-1` |
 
 **可用的 `mode` 过滤值：** `"video"` / `"image"`
 
@@ -88,6 +90,7 @@ lianwall hook list
 | `LIANWALL_EVENT` | 事件名 | `mode_changed` |
 | `LIANWALL_MODE_FROM` | 切换前模式 | `video` 或 `image` |
 | `LIANWALL_MODE_TO` | 切换后模式 | `video` 或 `image` |
+| `LIANWALL_OUTPUT` | 触发该事件的输出名（外部通配后端时为空） | `DP-1`、`HDMI-A-1` |
 
 **`mode` 过滤**：按切换后的模式过滤（即 `LIANWALL_MODE_TO`）。
 
@@ -349,10 +352,9 @@ LIANWALL_TRIGGER=manual_next \
 
 ## 多输出迁移约定
 
-在正式多输出版本中，旧规则里省略输出筛选的 `wallpaper_changed`
-Hook 默认只接收主输出上成功呈现的壁纸，继续使用 `LIANWALL_PATH`
-传递实际壁纸路径。旧版图片、视频配置都指向同一输出时，将该输出迁移为
-默认输出。CLI 壁纸命令省略输出参数时同样定位到默认输出。
+在统一 Output-First 多输出架构中：
 
-副屏事件需要在规则中显式选择输出。CLI 使用 `--output` 指定副屏。
-如果默认输出离线，保留其配置，避免将其他屏幕的壁纸用于系统配色。
+- 省略 `output` 字段的 `wallpaper_changed` 与 `mode_changed` Hook **默认只接收主输出上成功呈现的事件**，继续使用 `LIANWALL_PATH` 传递实际壁纸路径（并在具体 Wayland 输出场景下同时注入 `LIANWALL_OUTPUT`），保证现有主题脚本（如 pywal、matugen）不会因副屏切换而误改系统配色。
+- 如需监听特定副屏或全部输出，请在 `[[hook]]` 中显式配置 `output = "HDMI-A-1"`、`output = ["DP-1", "HDMI-A-1"]` 或 `output = "*"`。
+- 配置中未显式设置 `multi_output.primary` 时，若旧版 `video_engine.display` 与 `image_engine.outputs` 指向同一单输出，自动将其视为主输出；CLI 壁纸命令（`next`/`prev`/`set`/`mode`/`switch`）省略 `--output` 时同样定位到主输出，传入 `--output <NAME>` 可直接控制副屏。
+- 如果主输出离线，保留其主输出身份与配置，避免将其他副屏的壁纸误用于系统配色。

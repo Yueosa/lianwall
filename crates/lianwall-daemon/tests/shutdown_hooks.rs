@@ -44,6 +44,7 @@ fn run_case(signal: Option<i32>, duplicate: bool) {
         command,
         mode: None,
         trigger: None,
+        output: None,
         timeout: 1,
         enabled: true,
     });

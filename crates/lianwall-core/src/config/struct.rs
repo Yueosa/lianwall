@@ -21,18 +21,24 @@ pub struct Config {
 /// Settings specific to the native multi-output manager.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MultiOutputConfig {
+    /// Explicit primary output name (empty = derive from legacy display/outputs or first output).
     #[serde(default)]
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary: Option<String>,
+    pub primary: String,
+    /// Per-output overrides keyed by Wayland output name (e.g. "HDMI-A-1").
     #[serde(default)]
     pub outputs: std::collections::BTreeMap<String, OutputConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OutputConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<WallMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<ImageFit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode: Option<VideoDecode>,
 }
 
 /// 路径配置

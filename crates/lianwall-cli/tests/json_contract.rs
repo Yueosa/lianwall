@@ -541,3 +541,106 @@ fn diagnostics_json_preserves_negative_probe_results_and_log_metadata() {
     assert_eq!(logs["environment_override"], true);
     server.join().unwrap();
 }
+
+#[test]
+fn output_scoped_mode_and_switch_json_contracts() {
+    use lianwall_core::config::{VideoDecode, WallMode};
+    use lianwall_core::socket::{DecoderKind, NativePhase, NativeRuntime, OutputPlaybackStatus};
+
+    let image_playback = OutputPlaybackStatus {
+        runtime: NativeRuntime {
+            revision: 1,
+            phase: NativePhase::Running,
+            current: Some("/walls/portrait.png".into()),
+            media: Some(WallMode::Image),
+            output: Some("HDMI-A-1".into()),
+            ..Default::default()
+        },
+        rotation_interval_secs: 90,
+        paused: false,
+        saved_interval_secs: None,
+        next_switch_secs: Some(90),
+        can_go_back: false,
+        can_go_forward: false,
+        vram_degraded: false,
+    };
+    let video_playback = OutputPlaybackStatus {
+        runtime: NativeRuntime {
+            revision: 2,
+            phase: NativePhase::Running,
+            current: Some("/walls/loop.mp4".into()),
+            media: Some(WallMode::Video),
+            output: Some("HDMI-A-1".into()),
+            requested_decode: Some(VideoDecode::Auto),
+            decoder: Some(DecoderKind::Software),
+            ..Default::default()
+        },
+        rotation_interval_secs: 90,
+        paused: false,
+        saved_interval_secs: None,
+        next_switch_secs: Some(90),
+        can_go_back: true,
+        can_go_forward: false,
+        vram_degraded: false,
+    };
+
+    let fixture = Fixture::new();
+    let listener = fixture.listener();
+    let server = std::thread::spawn(move || {
+        // 1. `lianwall mode image --output HDMI-A-1 --json`
+        let (mut reader, mut writer) = accept(&listener);
+        let set_mode = request(&mut reader);
+        assert_eq!(set_mode["cmd"], "SetOutputMode");
+        assert_eq!(set_mode["output"], "HDMI-A-1");
+        assert_eq!(set_mode["mode"], "Image");
+        send(&mut writer, json!({"id":set_mode["id"],"type":"Ok"}));
+        let query = request(&mut reader);
+        assert_eq!(query["cmd"], "GetOutputPlayback");
+        assert_eq!(query["output"], "HDMI-A-1");
+        send(
+            &mut writer,
+            json!({"id":query["id"],"type":"OutputPlayback","payload":image_playback}),
+        );
+        drop(reader);
+        drop(writer);
+
+        // 2. `lianwall switch --output HDMI-A-1 --json`
+        let (mut reader, mut writer) = accept(&listener);
+        let query = request(&mut reader);
+        assert_eq!(query["cmd"], "GetOutputPlayback");
+        assert_eq!(query["output"], "HDMI-A-1");
+        send(
+            &mut writer,
+            json!({"id":query["id"],"type":"OutputPlayback","payload":image_playback}),
+        );
+        drop(reader);
+        drop(writer);
+
+        let (mut reader, mut writer) = accept(&listener);
+        let set_mode = request(&mut reader);
+        assert_eq!(set_mode["cmd"], "SetOutputMode");
+        assert_eq!(set_mode["output"], "HDMI-A-1");
+        assert_eq!(set_mode["mode"], "Video");
+        send(&mut writer, json!({"id":set_mode["id"],"type":"Ok"}));
+        let query = request(&mut reader);
+        assert_eq!(query["cmd"], "GetOutputPlayback");
+        send(
+            &mut writer,
+            json!({"id":query["id"],"type":"OutputPlayback","payload":video_playback}),
+        );
+    });
+
+    let mode_out = fixture.json(&["mode", "image", "--output", "HDMI-A-1", "--json"]);
+    assert_eq!(mode_out["success"], true);
+    assert_eq!(mode_out["output"], "HDMI-A-1");
+    assert_eq!(mode_out["mode"], "Image");
+    assert_eq!(mode_out["current_filename"], "portrait.png");
+
+    let switch_out = fixture.json(&["switch", "--output", "HDMI-A-1", "--json"]);
+    assert_eq!(switch_out["success"], true);
+    assert_eq!(switch_out["output"], "HDMI-A-1");
+    assert_eq!(switch_out["mode"], "Video");
+    assert_eq!(switch_out["current_filename"], "loop.mp4");
+
+    server.join().unwrap();
+}

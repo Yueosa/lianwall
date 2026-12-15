@@ -97,13 +97,20 @@ fn main() {
             output: Some(output),
             all: false,
         } => handlers::handle_output_step(&fmt, output, true),
-        Command::Switch => handlers::handle_switch(&fmt),
+        Command::Switch { output: None } => handlers::handle_switch(&fmt),
+        Command::Switch {
+            output: Some(output),
+        } => handlers::handle_output_switch(&fmt, output),
         Command::Set { path, output: None } => handlers::handle_set(&fmt, path),
         Command::Set {
             path,
             output: Some(output),
         } => handlers::handle_output_playback(&fmt, output, Some(path)),
-        Command::Mode { mode } => handlers::handle_mode(&fmt, mode),
+        Command::Mode { mode, output: None } => handlers::handle_mode(&fmt, mode),
+        Command::Mode {
+            mode,
+            output: Some(output),
+        } => handlers::handle_output_mode(&fmt, output, mode),
         Command::Lock { path } => handlers::handle_lock(&fmt, path),
         Command::Unlock { path } => handlers::handle_unlock(&fmt, path),
         Command::ToggleLock { path } => handlers::handle_toggle_lock(&fmt, path),

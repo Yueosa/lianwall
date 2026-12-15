@@ -71,9 +71,15 @@ pub struct OutputPlaybackStatus {
     #[serde(flatten)]
     pub runtime: NativeRuntime,
     pub rotation_interval_secs: u32,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_interval_secs: Option<u32>,
     pub next_switch_secs: Option<u64>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    #[serde(default)]
+    pub vram_degraded: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

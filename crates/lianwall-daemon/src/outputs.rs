@@ -81,3 +81,38 @@ pub fn discover() -> OutputSnapshot {
         error: text(&raw.error),
     }
 }
+
+/// Serialized async discovery shared by `GetOutputs`, playback, and the output watcher.
+pub async fn discover_async() -> Result<OutputSnapshot, String> {
+    static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = LIMIT
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| format!("Output discovery closed: {e}"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discover()
+    })
+    .await
+    .map_err(|e| format!("Output discovery failed: {e}"))
+}
+
+/// Non-blocking single-flight discovery used by external `GetOutputs` RPC queries.
+pub async fn try_discover_async() -> Result<OutputSnapshot, String> {
+    static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = LIMIT
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "Output discovery already in progress; retry shortly".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discover()
+    })
+    .await
+    .map_err(|e| format!("Output discovery failed: {e}"))
+}

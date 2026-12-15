@@ -59,6 +59,17 @@ pub struct HookEntry {
     #[serde(default)]
     pub trigger: Option<Vec<String>>,
 
+    /// 输出过滤（可选）：仅对 wallpaper_changed / mode_changed 有效
+    /// - 省略（None）：仅主输出触发（兼容旧规则，避免副屏壁纸影响主题脚本）
+    /// - `"*"` 或 `["*"]`：所有输出触发
+    /// - `"HDMI-A-1"` 或 `["DP-1", "HDMI-A-1"]`：仅匹配的输出触发
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string_or_vec"
+    )]
+    pub output: Option<Vec<String>>,
+
     /// 超时秒数（可选，默认 10s）
     #[serde(default = "default_timeout")]
     pub timeout: u64,
@@ -74,6 +85,27 @@ fn default_timeout() -> u64 {
 
 fn default_enabled() -> bool {
     true
+}
+
+fn deserialize_optional_string_or_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    Option::<OneOrMany>::deserialize(deserializer).map(|opt| {
+        opt.map(|value| match value {
+            OneOrMany::One(single) => vec![single],
+            OneOrMany::Many(many) => many,
+        })
+    })
 }
 
 /// 可触发的 hook 事件类型
@@ -141,6 +173,7 @@ pub const DEFAULT_HOOKS_TOML: &str = r#"# ======================================
 #   command  (string, 必填)  Shell 命令，通过 sh -c 执行，支持环境变量
 #   mode     (string, 可选)  模式过滤: "video" / "image"，仅对部分事件有效
 #   trigger  (array,  可选)  触发原因过滤，仅对 wallpaper_changed 有效
+#   output   (string/array, 可选) 输出过滤，省略时仅主输出触发；"*" 表示所有输出
 #   timeout  (int,    可选)  超时秒数，默认 10，超时后进程会被杀死
 #   enabled  (bool,   可选)  是否启用，默认 true
 #
@@ -166,6 +199,7 @@ pub const DEFAULT_HOOKS_TOML: &str = r#"# ======================================
 #       $LIANWALL_PATH       壁纸完整路径
 #       $LIANWALL_FILENAME   壁纸文件名
 #       $LIANWALL_MODE       当前模式 (video/image)
+#       $LIANWALL_OUTPUT     触发此次变更的输出名（如 DP-1，可能为空）
 #       $LIANWALL_TRIGGER    触发原因 (scheduled/manual_next/manual_prev/
 #                            manual_set/mode_switch/vram_downgrade/
 #                            vram_upgrade/time_point_refresh/daemon_start)
@@ -248,3 +282,38 @@ pub const DEFAULT_HOOKS_TOML: &str = r#"# ======================================
 # command = "rm -f /tmp/lianwall-*.log"
 # timeout = 5
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_output_filter_accepts_omitted_single_or_array() {
+        let toml = r#"
+[[hook]]
+name = "primary-only"
+on = "wallpaper_changed"
+command = "echo primary"
+
+[[hook]]
+name = "secondary-one"
+on = "wallpaper_changed"
+output = "HDMI-A-1"
+command = "echo hdmi"
+
+[[hook]]
+name = "multi"
+on = "wallpaper_changed"
+output = ["DP-1", "HDMI-A-1"]
+command = "echo multi"
+"#;
+        let parsed: HookConfig = toml::from_str(toml).unwrap();
+        assert_eq!(parsed.hook.len(), 3);
+        assert_eq!(parsed.hook[0].output, None);
+        assert_eq!(parsed.hook[1].output, Some(vec!["HDMI-A-1".to_string()]));
+        assert_eq!(
+            parsed.hook[2].output,
+            Some(vec!["DP-1".to_string(), "HDMI-A-1".to_string()])
+        );
+    }
+}

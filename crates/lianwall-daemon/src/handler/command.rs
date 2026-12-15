@@ -1,65 +1,17 @@
 //! Command Handler - 修改操作处理
 //!
-//! 这些请求会修改状态，通过 CommandQueue 串行执行
-//!
-//! # 设计决策
-//!
-//! TODO: CLI 异步响应模式
-//! 当前方案: 等待命令完成后返回 Ok
-//! 未来方案: 立即返回 + 订阅事件确认（适用于需要快速响应的场景）
-//! 切换原因: 目前 CLI 场景可以接受短暂等待，保持简单
+//! 这些请求会修改状态，通过 CommandQueue 串行执行或委托给统一 OutputManager。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use lianwall_core::algorithm::{SelectionConfig, commit_selection, preview_next_with_config};
 use lianwall_core::config::WallMode;
-use lianwall_core::socket::{ErrorCode, Request, Response, VramOverrideAction, WallpaperTrigger};
+use lianwall_core::socket::{ErrorCode, Request, Response, WallpaperTrigger};
 use lianwall_core::wallpaper::{WeightsFile, export_to_persisted, save_weights};
 
 use crate::event::{Event, EventBus, SpaceUpdateReason};
+use crate::output_playback::OutputAction;
 use crate::state::SharedState;
-
-fn publish_mode_changed_if_needed(event_bus: &EventBus, old_mode: WallMode, new_mode: WallMode) {
-    if old_mode != new_mode {
-        event_bus.publish(Event::ModeChanged {
-            from: old_mode,
-            to: new_mode,
-        });
-    }
-}
-
-async fn selection_config_from_state(state: &Arc<SharedState>) -> SelectionConfig {
-    let config = state.config.read().await;
-    SelectionConfig {
-        bias_lambda: config.algorithm.bias_lambda,
-        temperature: config.algorithm.temperature,
-    }
-}
-
-async fn sync_space_current_index(state: &Arc<SharedState>, mode: WallMode, path: &PathBuf) {
-    match mode {
-        WallMode::Video => {
-            let mut space = state.video_space.write().await;
-            space.current_index = space.items.iter().position(|item| &item.path == path);
-        }
-        WallMode::Image => {
-            let mut space = state.image_space.write().await;
-            space.current_index = space.items.iter().position(|item| &item.path == path);
-        }
-    }
-}
-
-async fn commit_selected(state: &SharedState, mode: WallMode, path: &PathBuf) {
-    let mut space = match mode {
-        WallMode::Video => state.video_space.write().await,
-        WallMode::Image => state.image_space.write().await,
-    };
-    if let Some(index) = space.items.iter().position(|item| &item.path == path) {
-        commit_selection(&mut space, index);
-    }
-}
 
 /// 处理命令请求
 pub async fn handle_command(
@@ -67,21 +19,6 @@ pub async fn handle_command(
     event_bus: &EventBus,
     request: Request,
 ) -> Response {
-    if state.output_playback.enabled
-        && matches!(
-            request,
-            Request::Next { .. }
-                | Request::Prev { .. }
-                | Request::SetWallpaper { .. }
-                | Request::SetMode { .. }
-                | Request::VramOverride { .. }
-        )
-    {
-        return Response::error(
-            ErrorCode::InvalidRequest,
-            "Use output-specific playback in multi-output preview",
-        );
-    }
     match request {
         Request::Ping => Response::Pong {
             uptime_secs: state.uptime_secs(),
@@ -90,11 +27,99 @@ pub async fn handle_command(
 
         Request::Next { trigger_hint } => {
             let trigger = trigger_hint.unwrap_or(WallpaperTrigger::ManualNext);
-            handle_next(state, event_bus, trigger).await
+            let action = match trigger {
+                WallpaperTrigger::VramDowngrade => OutputAction::Mode(WallMode::Image, trigger),
+                WallpaperTrigger::VramUpgrade => OutputAction::Mode(WallMode::Video, trigger),
+                _ => OutputAction::Next(trigger),
+            };
+            state
+                .outputs
+                .execute_primary(state, event_bus, action)
+                .await
         }
         Request::Prev { trigger_hint } => {
             let trigger = trigger_hint.unwrap_or(WallpaperTrigger::ManualPrev);
-            handle_prev(state, event_bus, trigger).await
+            state
+                .outputs
+                .execute_primary(state, event_bus, OutputAction::Prev(trigger))
+                .await
+        }
+        Request::SetWallpaper { path } => {
+            state
+                .outputs
+                .execute_primary(
+                    state,
+                    event_bus,
+                    OutputAction::Set(path, WallpaperTrigger::ManualSet),
+                )
+                .await
+        }
+        Request::SetMode { mode } => {
+            state
+                .outputs
+                .execute_primary(
+                    state,
+                    event_bus,
+                    OutputAction::Mode(mode, WallpaperTrigger::ModeSwitch),
+                )
+                .await
+        }
+
+        Request::SetOutputWallpaper { output, path } => {
+            state
+                .outputs
+                .execute_output(
+                    state,
+                    event_bus,
+                    output,
+                    OutputAction::Set(path, WallpaperTrigger::ManualSet),
+                )
+                .await
+        }
+        Request::SetOutputMode { output, mode } => {
+            state
+                .outputs
+                .execute_output(
+                    state,
+                    event_bus,
+                    output,
+                    OutputAction::Mode(mode, WallpaperTrigger::ModeSwitch),
+                )
+                .await
+        }
+        Request::NextOutputWallpaper { output } => {
+            state
+                .outputs
+                .execute_output(
+                    state,
+                    event_bus,
+                    output,
+                    OutputAction::Next(WallpaperTrigger::ManualNext),
+                )
+                .await
+        }
+        Request::PrevOutputWallpaper { output } => {
+            state
+                .outputs
+                .execute_output(
+                    state,
+                    event_bus,
+                    output,
+                    OutputAction::Prev(WallpaperTrigger::ManualPrev),
+                )
+                .await
+        }
+        Request::SetOutputRotation {
+            output,
+            interval_secs,
+        } => {
+            state
+                .outputs
+                .set_output_rotation(state, event_bus, &output, interval_secs)
+                .await
+        }
+        Request::StepAllOutputs { backwards } => {
+            state.outputs.step_all(state, event_bus, backwards).await
         }
 
         Request::SetFavorite { path, favorite } => {
@@ -106,10 +131,6 @@ pub async fn handle_command(
                 Err(error) => Response::error(ErrorCode::InternalError, error),
             }
         }
-        Request::SetWallpaper { path } => {
-            handle_set_wallpaper(state, event_bus, path, WallpaperTrigger::ManualSet).await
-        }
-        Request::SetMode { mode } => handle_set_mode(state, event_bus, mode).await,
 
         Request::Lock { path } => handle_lock(state, event_bus, path).await,
         Request::Unlock { path } => handle_unlock(state, event_bus, path).await,
@@ -124,428 +145,24 @@ pub async fn handle_command(
 
         Request::Shutdown => handle_shutdown(state, event_bus).await,
 
-        Request::VramOverride { action } => handle_vram_override(state, event_bus, action).await,
+        Request::VramOverride { action } => {
+            state
+                .outputs
+                .apply_vram_override(state, event_bus, action)
+                .await
+        }
 
-        Request::PauseRotation => handle_pause_rotation(state, event_bus).await,
-        Request::ResumeRotation => handle_resume_rotation(state, event_bus).await,
+        Request::PauseRotation => state.outputs.pause_primary_rotation(state, event_bus).await,
+        Request::ResumeRotation => {
+            state
+                .outputs
+                .resume_primary_rotation(state, event_bus)
+                .await
+        }
 
         // Query 请求不应该到这里
         _ => Response::error(ErrorCode::InvalidRequest, "Not a command request"),
     }
-}
-
-/// 暂停当前模式的自动轮换
-///
-/// 只改内存 config（不写盘）,saved interval 存 daemon 内存,重启丢失
-async fn handle_pause_rotation(state: &Arc<SharedState>, event_bus: &EventBus) -> Response {
-    let mode = *state.engine.mode.read().await;
-    let (key, saved_lock) = match mode {
-        WallMode::Video => ("video_engine.interval", &state.saved_video_interval),
-        WallMode::Image => ("image_engine.interval", &state.saved_image_interval),
-    };
-
-    let mut config = state.config.write().await;
-    let interval = match mode {
-        WallMode::Video => config.video_engine.interval,
-        WallMode::Image => config.image_engine.interval,
-    };
-    if interval == 0 {
-        return Response::error(ErrorCode::InvalidRequest, "Rotation is already paused");
-    }
-
-    *saved_lock.write().await = Some(interval);
-    match mode {
-        WallMode::Video => config.video_engine.interval = 0,
-        WallMode::Image => config.image_engine.interval = 0,
-    }
-    let old_value = serde_json::Value::from(interval);
-    drop(config);
-
-    // 同步清除 next_switch:scheduler 异步处理事件前,客户端查询不能读到旧值
-    state.set_next_switch(None).await;
-
-    // 触发 scheduler 重建 timer（interval=0 即暂停）
-    event_bus.publish(Event::ConfigChanged {
-        key: key.to_string(),
-        old_value,
-        new_value: serde_json::Value::from(0),
-    });
-
-    tracing::info!(
-        "Rotation paused for {:?} (saved interval: {}s)",
-        mode,
-        interval
-    );
-    Response::ok()
-}
-
-/// 恢复当前模式的自动轮换
-async fn handle_resume_rotation(state: &Arc<SharedState>, event_bus: &EventBus) -> Response {
-    let mode = *state.engine.mode.read().await;
-    let (key, saved_lock) = match mode {
-        WallMode::Video => ("video_engine.interval", &state.saved_video_interval),
-        WallMode::Image => ("image_engine.interval", &state.saved_image_interval),
-    };
-
-    let saved = saved_lock.write().await.take();
-    let Some(saved) = saved else {
-        let config = state.get_config().await;
-        let interval = match mode {
-            WallMode::Video => config.video_engine.interval,
-            WallMode::Image => config.image_engine.interval,
-        };
-        let message = if interval == 0 {
-            "Rotation is paused by configuration; set a positive interval to resume"
-        } else {
-            "Rotation is not paused"
-        };
-        return Response::error(ErrorCode::InvalidRequest, message);
-    };
-
-    let mut config = state.config.write().await;
-    match mode {
-        WallMode::Video => config.video_engine.interval = saved,
-        WallMode::Image => config.image_engine.interval = saved,
-    }
-    drop(config);
-
-    // 同步重置 next_switch:scheduler 异步重建 timer 前,客户端查询必须读到新值
-    state
-        .set_next_switch(Some(Instant::now() + Duration::from_secs(saved)))
-        .await;
-
-    event_bus.publish(Event::ConfigChanged {
-        key: key.to_string(),
-        old_value: serde_json::Value::from(0),
-        new_value: serde_json::Value::from(saved),
-    });
-
-    tracing::info!("Rotation resumed for {:?} (interval: {}s)", mode, saved);
-    Response::ok()
-}
-
-/// 切换到下一张壁纸（浏览器式前进）
-///
-/// 行为：
-/// - 光标在末尾：通过算法选出新壁纸，追加到历史，光标指向末尾
-/// - 光标不在末尾：光标前进一步，播放光标指向的壁纸
-async fn handle_next(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    trigger: WallpaperTrigger,
-) -> Response {
-    match trigger {
-        WallpaperTrigger::VramDowngrade => {
-            return handle_set_mode_with_trigger(state, event_bus, WallMode::Image, trigger).await;
-        }
-        WallpaperTrigger::VramUpgrade => {
-            return handle_set_mode_with_trigger(state, event_bus, WallMode::Video, trigger).await;
-        }
-        _ => (),
-    }
-    let mode = *state.engine.mode.read().await;
-    let selection = selection_config_from_state(state).await;
-
-    // 检查历史光标位置
-    let is_at_end = state.playback_history.read().await.is_at_end();
-
-    if !is_at_end {
-        // 光标不在末尾：前进一步，播放历史记录
-        let path = {
-            let history = state.playback_history.read().await;
-            match history.peek_forward() {
-                Some(p) => p,
-                None => return Response::error(ErrorCode::NoHistory, "Cannot forward in history"),
-            }
-        };
-
-        // 检测壁纸类型决定模式
-        let detected_mode = detect_mode(&path);
-
-        // 应用壁纸
-        if let Err(e) = apply_wallpaper(state, &path, detected_mode).await {
-            return Response::error(
-                ErrorCode::EngineError,
-                format!("Failed to apply wallpaper {:?}: {}", path, e),
-            );
-        }
-
-        state.playback_history.write().await.forward();
-
-        // 更新模式和当前壁纸
-        *state.engine.mode.write().await = detected_mode;
-        *state.engine.current.write().await = Some(path.clone());
-        state.library.activate(&path).await;
-        sync_space_current_index(state, detected_mode, &path).await;
-
-        publish_mode_changed_if_needed(event_bus, mode, detected_mode);
-
-        // 发布事件
-        event_bus.publish(Event::WallpaperChanged {
-            path,
-            mode: detected_mode,
-            trigger,
-        });
-
-        return Response::ok();
-    }
-
-    // 光标在末尾：通过算法选出新壁纸
-    let path = match mode {
-        WallMode::Video => {
-            let space = state.video_space.read().await;
-            match preview_next_with_config(&space, selection) {
-                Some(output) => space.items[output].path.clone(),
-                None => {
-                    return Response::error(ErrorCode::EmptySpace, "No available video wallpapers");
-                }
-            }
-        }
-        WallMode::Image => {
-            let space = state.image_space.read().await;
-            match preview_next_with_config(&space, selection) {
-                Some(output) => space.items[output].path.clone(),
-                None => {
-                    return Response::error(ErrorCode::EmptySpace, "No available image wallpapers");
-                }
-            }
-        }
-    };
-
-    // 应用壁纸
-    if let Err(e) = apply_wallpaper(state, &path, mode).await {
-        return Response::error(
-            ErrorCode::EngineError,
-            format!("Failed to apply wallpaper {:?}: {}", path, e),
-        );
-    }
-
-    commit_selected(state, mode, &path).await;
-    state.playback_history.write().await.push(path.clone());
-
-    // 更新当前壁纸
-    *state.engine.current.write().await = Some(path.clone());
-    state.library.activate(&path).await;
-
-    // 发布事件
-    event_bus.publish(Event::WallpaperChanged {
-        path,
-        mode,
-        trigger,
-    });
-
-    Response::ok()
-}
-
-/// 切换到上一张壁纸（浏览器式后退）
-///
-/// 光标后退一步，播放光标指向的壁纸
-async fn handle_prev(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    trigger: WallpaperTrigger,
-) -> Response {
-    let old_mode = *state.engine.mode.read().await;
-
-    // 从播放历史后退
-    let path = {
-        let history = state.playback_history.read().await;
-        match history.peek_backward() {
-            Some(p) => p,
-            None => {
-                return Response::error(ErrorCode::NoHistory, "No previous wallpaper in history");
-            }
-        }
-    };
-
-    // 检测壁纸类型决定模式
-    let detected_mode = detect_mode(&path);
-
-    // 应用壁纸（如果文件不存在，apply_wallpaper 会返回错误）
-    if let Err(e) = apply_wallpaper(state, &path, detected_mode).await {
-        return Response::error(
-            ErrorCode::EngineError,
-            format!("Failed to apply wallpaper {:?}: {}", path, e),
-        );
-    }
-
-    state.playback_history.write().await.backward();
-
-    // 更新模式和当前壁纸
-    *state.engine.mode.write().await = detected_mode;
-    *state.engine.current.write().await = Some(path.clone());
-    state.library.activate(&path).await;
-    sync_space_current_index(state, detected_mode, &path).await;
-
-    publish_mode_changed_if_needed(event_bus, old_mode, detected_mode);
-
-    // 发布事件
-    event_bus.publish(Event::WallpaperChanged {
-        path,
-        mode: detected_mode,
-        trigger,
-    });
-
-    Response::ok()
-}
-
-/// 从文件扩展名检测壁纸模式
-fn detect_mode(path: &Path) -> WallMode {
-    if lianwall_core::wallpaper::is_video_path(path) {
-        WallMode::Video
-    } else {
-        WallMode::Image
-    }
-}
-
-/// 设置指定壁纸
-async fn handle_set_wallpaper(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    path: PathBuf,
-    trigger: WallpaperTrigger,
-) -> Response {
-    let old_mode = *state.engine.mode.read().await;
-
-    // 检测壁纸类型
-    let mode = detect_mode(&path);
-
-    // 应用壁纸
-    if let Err(e) = apply_wallpaper(state, &path, mode).await {
-        return Response::error(
-            ErrorCode::EngineError,
-            format!("Failed to apply wallpaper {:?}: {}", path, e),
-        );
-    }
-
-    // 追加到播放历史（非导航触发，截断光标之后的前进历史）
-    state.playback_history.write().await.push(path.clone());
-
-    // 更新模式和当前壁纸
-    *state.engine.mode.write().await = mode;
-    *state.engine.current.write().await = Some(path.clone());
-    state.library.activate(&path).await;
-    sync_space_current_index(state, mode, &path).await;
-
-    publish_mode_changed_if_needed(event_bus, old_mode, mode);
-
-    // 发布事件
-    event_bus.publish(Event::WallpaperChanged {
-        path,
-        mode,
-        trigger,
-    });
-
-    Response::ok()
-}
-
-/// 设置模式
-async fn handle_set_mode(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    mode: WallMode,
-) -> Response {
-    handle_set_mode_with_trigger(state, event_bus, mode, WallpaperTrigger::ModeSwitch).await
-}
-
-async fn handle_set_mode_with_trigger(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    mode: WallMode,
-    trigger: WallpaperTrigger,
-) -> Response {
-    let selection = selection_config_from_state(state).await;
-    let old_mode = *state.engine.mode.read().await;
-
-    if old_mode == mode {
-        return Response::ok(); // 模式未变
-    }
-
-    // 先选好壁纸路径，但不提交模式变更
-    let path = match mode {
-        WallMode::Video => {
-            let space = state.video_space.read().await;
-            space
-                .current_index
-                .and_then(|i| space.items.get(i).map(|w| w.path.clone()))
-        }
-        WallMode::Image => {
-            let space = state.image_space.read().await;
-            space
-                .current_index
-                .and_then(|i| space.items.get(i).map(|w| w.path.clone()))
-        }
-    };
-
-    let path = match path {
-        Some(p) => p,
-        None => {
-            // current_index 为 None（首次进入该模式），通过 select_next 选一张
-            match mode {
-                WallMode::Video => {
-                    let space = state.video_space.read().await;
-                    match preview_next_with_config(&space, selection) {
-                        Some(output) => space.items[output].path.clone(),
-                        None => {
-                            // 空间为空，仍然切换模式并发布事件
-                            *state.engine.mode.write().await = mode;
-                            event_bus.publish(Event::ModeChanged {
-                                from: old_mode,
-                                to: mode,
-                            });
-                            return Response::ok();
-                        }
-                    }
-                }
-                WallMode::Image => {
-                    let space = state.image_space.read().await;
-                    match preview_next_with_config(&space, selection) {
-                        Some(output) => space.items[output].path.clone(),
-                        None => {
-                            *state.engine.mode.write().await = mode;
-                            event_bus.publish(Event::ModeChanged {
-                                from: old_mode,
-                                to: mode,
-                            });
-                            return Response::ok();
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    // 先应用壁纸，成功后才提交模式变更
-    if let Err(e) = apply_wallpaper(state, &path, mode).await {
-        // apply 失败 → 不提交模式，保持 old_mode
-        return Response::error(
-            ErrorCode::EngineError,
-            format!("Failed to apply wallpaper {:?}: {}", path, e),
-        );
-    }
-
-    commit_selected(state, mode, &path).await;
-    // 应用成功，提交模式变更
-    *state.engine.mode.write().await = mode;
-
-    // 追加到播放历史（模式切换属于非导航触发）
-    state.playback_history.write().await.push(path.clone());
-
-    *state.engine.current.write().await = Some(path.clone());
-    state.library.activate(&path).await;
-
-    // 发布模式变更 + 壁纸切换事件
-    event_bus.publish(Event::ModeChanged {
-        from: old_mode,
-        to: mode,
-    });
-    event_bus.publish(Event::WallpaperChanged {
-        path,
-        mode,
-        trigger,
-    });
-
-    Response::ok()
 }
 
 /// 锁定操作类型
@@ -565,7 +182,7 @@ async fn modify_lock_state(
     path: PathBuf,
     action: LockAction,
 ) -> Response {
-    let current_mode = *state.engine.mode.read().await;
+    let current_mode = state.outputs.primary_summary(state).await.mode;
 
     // 同时在两个空间中搜索并修改锁定状态
     let mut found_in_video = false;
@@ -724,10 +341,13 @@ async fn handle_set_config(
     // Commit only after persistence succeeds; errors leave memory and events unchanged.
     let log_level = candidate.daemon.log_level.clone();
     state.set_config(candidate).await;
-    if key == "daemon.log_level" {
-        if let Err(error) = state.logs.set_level(&log_level) {
-            tracing::error!(%error,"Saved log level could not be applied to the active subscriber");
-        }
+    if key == "daemon.log_level"
+        && let Err(error) = state.logs.set_level(&log_level)
+    {
+        tracing::error!(
+            %error,
+            "Saved log level could not be applied to the active subscriber"
+        );
     }
     if key == "video_engine.interval" {
         *state.saved_video_interval.write().await = None;
@@ -735,21 +355,8 @@ async fn handle_set_config(
         *state.saved_image_interval.write().await = None;
     }
 
-    // 当前模式的 interval 被修改时,同步更新 next_switch:
-    // scheduler 异步重建 timer 前,客户端查询必须读到新值
-    let mode = *state.engine.mode.read().await;
-    let affects_rotation = matches!(
-        (mode, key.as_str()),
-        (WallMode::Video, "video_engine.interval") | (WallMode::Image, "image_engine.interval")
-    );
-    if affects_rotation
-        && old_value != value
-        && let Some(v) = value.as_u64()
-    {
-        let base = Instant::now();
-        let next = (v > 0).then(|| base + Duration::from_secs(v));
-        state.set_next_switch(next).await;
-    }
+    let changed = old_value != value;
+    state.outputs.on_config_changed(state, &key, changed).await;
 
     // 发布配置变更事件
     event_bus.publish(Event::ConfigChanged {
@@ -757,6 +364,14 @@ async fn handle_set_config(
         old_value,
         new_value: value,
     });
+    if changed
+        && matches!(
+            key.as_str(),
+            "video_engine.interval" | "image_engine.interval"
+        )
+    {
+        event_bus.publish(Event::SchedulerTick);
+    }
 
     tracing::info!("Config key '{}' updated and saved", key);
     Response::ok()
@@ -773,12 +388,14 @@ async fn handle_reload_config(state: &Arc<SharedState>, event_bus: &EventBus) ->
             // 磁盘配置为准,清除悬空的轮换暂停态
             *state.saved_video_interval.write().await = None;
             *state.saved_image_interval.write().await = None;
+            state.outputs.on_config_reloaded(state).await;
             // 整体重载时 key 为 "all"，old/new 为 null
             event_bus.publish(Event::ConfigChanged {
                 key: "all".to_string(),
                 old_value: serde_json::Value::Null,
                 new_value: serde_json::Value::Null,
             });
+            event_bus.publish(Event::SchedulerTick);
             Response::ok()
         }
         Err(e) => Response::error(
@@ -940,12 +557,9 @@ async fn handle_rescan(state: &Arc<SharedState>, event_bus: &EventBus) -> Respon
             });
         }
 
-        // 检查当前壁纸是否仍在空间中，如果不在则自动选择新壁纸
-        let current_mode = *state.engine.mode.read().await;
-        let current_path = state.engine.current.read().await.clone();
-
-        let current_valid = if let Some(ref path) = current_path {
-            let space = if current_mode == WallMode::Video {
+        let summary = state.outputs.primary_summary(&state).await;
+        let current_valid = if let Some(ref path) = summary.current {
+            let space = if summary.mode == WallMode::Video {
                 state.video_space.read().await
             } else {
                 state.image_space.read().await
@@ -955,14 +569,11 @@ async fn handle_rescan(state: &Arc<SharedState>, event_bus: &EventBus) -> Respon
             false
         };
 
-        if !current_valid && current_path.is_some() {
-            // 当前壁纸不在新空间中，但不清除 engine.current
-            // 这样屏幕会继续显示旧壁纸，等待下次 interval 或用户手动 next
+        if !current_valid && summary.current.is_some() {
             tracing::warn!(
                 "Current wallpaper {:?} no longer in space after rescan, will switch on next interval",
-                current_path
+                summary.current
             );
-            // current_index 在 rebuild_space 中已经是 None 了（因为找不到该路径）
         }
 
         let video_count = state.video_space.read().await.len();
@@ -987,33 +598,4 @@ async fn handle_shutdown(state: &Arc<SharedState>, _event_bus: &EventBus) -> Res
     state.trigger_shutdown();
 
     Response::ok()
-}
-
-async fn apply_wallpaper(state: &SharedState, path: &Path, mode: WallMode) -> anyhow::Result<()> {
-    crate::backend::apply(state, path, mode)
-        .await
-        .inspect_err(|error| {
-            tracing::error!(?path, %error, "Wallpaper apply failed");
-        })
-}
-
-/// 手动覆盖 VRAM 状态并立即生效
-async fn handle_vram_override(
-    state: &Arc<SharedState>,
-    event_bus: &EventBus,
-    action: VramOverrideAction,
-) -> Response {
-    let (mode, trigger, value) = match action {
-        VramOverrideAction::Reset => {
-            *state.vram_override.write().await = None;
-            return Response::ok();
-        }
-        VramOverrideAction::Downgrade => (WallMode::Image, WallpaperTrigger::VramDowngrade, true),
-        VramOverrideAction::Upgrade => (WallMode::Video, WallpaperTrigger::VramUpgrade, false),
-    };
-    let response = handle_set_mode_with_trigger(state, event_bus, mode, trigger).await;
-    if matches!(response, Response::Ok) {
-        *state.vram_override.write().await = Some(value);
-    }
-    response
 }

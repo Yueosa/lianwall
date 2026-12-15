@@ -44,9 +44,9 @@ pub enum Command {
     Restart,
 
     // === 状态查询 ===
-    /// Play media on one output in the multi-output preview
+    /// Play media on a specific output
     OutputSet { output: String, path: PathBuf },
-    /// Show playback state for one preview output
+    /// Show playback state for a specific output
     OutputStatus { output: String },
     /// Set one output rotation interval in seconds; zero pauses it
     OutputRotation { output: String, interval_secs: u32 },
@@ -115,7 +115,10 @@ pub enum Command {
     },
 
     /// Toggle between Video and Image mode
-    Switch,
+    Switch {
+        #[arg(long)]
+        output: Option<String>,
+    },
 
     /// Set specific wallpaper
     Set {
@@ -130,6 +133,8 @@ pub enum Command {
         /// Mode: video or image
         #[arg(value_parser = parse_mode)]
         mode: ModeArg,
+        #[arg(long)]
+        output: Option<String>,
     },
 
     /// Lock a wallpaper (exclude from rotation)
