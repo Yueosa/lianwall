@@ -5,6 +5,7 @@
 struct lw_output_info {
     uint32_t registry_id, version;
     int32_t width, height, refresh_millihz, scale, transform;
+    int32_t x, y, logical_width, logical_height, has_position, has_logical_size;
     char name[128], description[256];
 };
 struct lw_output_snapshot {

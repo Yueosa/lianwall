@@ -1,6 +1,17 @@
 //! A short, independent Wayland registry query, isolated from the renderer owner.
 use lianwall_core::socket::{OutputInfo, OutputProtocols, OutputSnapshot};
 use std::ffi::{CStr, c_char};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+static DISCOVERY_LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn discovery_semaphore() -> Arc<Semaphore> {
+    DISCOVERY_LIMIT
+        .get_or_init(|| Arc::new(Semaphore::new(1)))
+        .clone()
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawOutput {
@@ -11,6 +22,12 @@ struct RawOutput {
     refresh_millihz: i32,
     scale: i32,
     transform: i32,
+    x: i32,
+    y: i32,
+    logical_width: i32,
+    logical_height: i32,
+    has_position: i32,
+    has_logical_size: i32,
     name: [c_char; 128],
     description: [c_char; 256],
 }
@@ -69,6 +86,13 @@ pub fn discover() -> OutputSnapshot {
                 refresh_millihz: (entry.refresh_millihz > 0).then_some(entry.refresh_millihz),
                 integer_scale: entry.scale,
                 transform: entry.transform,
+                x: (entry.has_position != 0).then_some(entry.x),
+                y: (entry.has_position != 0).then_some(entry.y),
+                logical_width: (entry.has_logical_size != 0 && entry.logical_width > 0)
+                    .then_some(entry.logical_width),
+                logical_height: (entry.has_logical_size != 0 && entry.logical_height > 0)
+                    .then_some(entry.logical_height),
+                ..Default::default()
             }
         })
         .collect();
@@ -84,11 +108,7 @@ pub fn discover() -> OutputSnapshot {
 
 /// Serialized async discovery shared by `GetOutputs`, playback, and the output watcher.
 pub async fn discover_async() -> Result<OutputSnapshot, String> {
-    static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let permit = LIMIT
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-        .clone()
+    let permit = discovery_semaphore()
         .acquire_owned()
         .await
         .map_err(|e| format!("Output discovery closed: {e}"))?;
@@ -102,11 +122,7 @@ pub async fn discover_async() -> Result<OutputSnapshot, String> {
 
 /// Non-blocking single-flight discovery used by external `GetOutputs` RPC queries.
 pub async fn try_discover_async() -> Result<OutputSnapshot, String> {
-    static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let permit = LIMIT
-        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-        .clone()
+    let permit = discovery_semaphore()
         .try_acquire_owned()
         .map_err(|_| "Output discovery already in progress; retry shortly".to_owned())?;
     tokio::task::spawn_blocking(move || {

@@ -1,4 +1,5 @@
 #include "outputs.h"
+#include "xdg-output-client.h"
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
@@ -8,11 +9,14 @@
 #include <wayland-client.h>
 struct probe_entry {
     struct wl_output *object;
+    struct zxdg_output_v1 *xdg_output;
+    int has_xdg_pos;
     struct lw_output_info info;
 };
 struct probe {
     struct wl_display *display;
     struct wl_registry *registry;
+    struct zxdg_output_manager_v1 *xdg_output_manager;
     struct probe_entry entries[LW_OUTPUT_LIMIT];
     struct lw_output_snapshot *result;
 };
@@ -22,6 +26,10 @@ static double now(void) {
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 static void release(struct probe_entry *entry) {
+    if (entry->xdg_output) {
+        zxdg_output_v1_destroy(entry->xdg_output);
+        entry->xdg_output = NULL;
+    }
     if (!entry->object)
         return;
     if (entry->info.version >= 3)
@@ -30,18 +38,60 @@ static void release(struct probe_entry *entry) {
         wl_output_destroy(entry->object);
     memset(entry, 0, sizeof(*entry));
 }
+static void xdg_logical_position(void *data, struct zxdg_output_v1 *xdg_output, int32_t x,
+                                 int32_t y) {
+    (void)xdg_output;
+    struct probe_entry *entry = data;
+    entry->has_xdg_pos = 1;
+    entry->info.x = x;
+    entry->info.y = y;
+    entry->info.has_position = 1;
+}
+static void xdg_logical_size(void *data, struct zxdg_output_v1 *xdg_output, int32_t width,
+                             int32_t height) {
+    (void)xdg_output;
+    struct probe_entry *entry = data;
+    if (width > 0 && height > 0) {
+        entry->info.logical_width = width;
+        entry->info.logical_height = height;
+        entry->info.has_logical_size = 1;
+    }
+}
+static void xdg_done(void *data, struct zxdg_output_v1 *xdg_output) {
+    (void)data;
+    (void)xdg_output;
+}
+static void xdg_name(void *data, struct zxdg_output_v1 *xdg_output, const char *value) {
+    (void)xdg_output;
+    struct lw_output_info *info = &((struct probe_entry *)data)->info;
+    if (!info->name[0] && value && strlen(value) < sizeof(info->name))
+        snprintf(info->name, sizeof(info->name), "%s", value);
+}
+static void xdg_description(void *data, struct zxdg_output_v1 *xdg_output, const char *value) {
+    (void)xdg_output;
+    struct lw_output_info *info = &((struct probe_entry *)data)->info;
+    if (!info->description[0] && value)
+        snprintf(info->description, sizeof(info->description), "%s", value);
+}
+static const struct zxdg_output_v1_listener xdg_output_listener = {
+    xdg_logical_position, xdg_logical_size, xdg_done, xdg_name, xdg_description,
+};
 static void geometry(void *data, struct wl_output *output, int32_t x, int32_t y, int32_t pw,
                      int32_t ph, int32_t subpixel, const char *make, const char *model,
                      int32_t transform) {
     (void)output;
-    (void)x;
-    (void)y;
     (void)pw;
     (void)ph;
     (void)subpixel;
     (void)make;
     (void)model;
-    ((struct probe_entry *)data)->info.transform = transform;
+    struct probe_entry *entry = data;
+    entry->info.transform = transform;
+    if (!entry->has_xdg_pos) {
+        entry->info.x = x;
+        entry->info.y = y;
+        entry->info.has_position = 1;
+    }
 }
 static void mode(void *data, struct wl_output *output, uint32_t flags, int32_t w, int32_t h,
                  int32_t refresh) {
@@ -88,7 +138,11 @@ static void global(void *data, struct wl_registry *registry, uint32_t id, const 
         result->fractional_scale = 1;
     else if (!strcmp(interface, "wp_presentation"))
         result->presentation = 1;
-    else if (!strcmp(interface, "wl_output")) {
+    else if (!strcmp(interface, "zxdg_output_manager_v1") && !probe->xdg_output_manager) {
+        uint32_t bind_version = version < 3 ? version : 3;
+        probe->xdg_output_manager =
+            wl_registry_bind(registry, id, &zxdg_output_manager_v1_interface, bind_version);
+    } else if (!strcmp(interface, "wl_output")) {
         for (int i = 0; i < LW_OUTPUT_LIMIT; i++) {
             struct probe_entry *entry = &probe->entries[i];
             if (entry->object)
@@ -187,6 +241,17 @@ int lw_query_outputs(struct lw_output_snapshot *result, int timeout_ms) {
     wl_registry_add_listener(probe.registry, &registry_listener, &probe);
     double deadline = now() + timeout_ms / 1000.0;
     int status = roundtrip(probe.display, deadline);
+    if (!status && probe.xdg_output_manager) {
+        for (int i = 0; i < LW_OUTPUT_LIMIT; i++) {
+            struct probe_entry *entry = &probe.entries[i];
+            if (!entry->object)
+                continue;
+            entry->xdg_output = zxdg_output_manager_v1_get_xdg_output(probe.xdg_output_manager,
+                                                                      entry->object);
+            if (entry->xdg_output)
+                zxdg_output_v1_add_listener(entry->xdg_output, &xdg_output_listener, entry);
+        }
+    }
     if (!status)
         status = roundtrip(probe.display, deadline);
     for (int i = 0; i < LW_OUTPUT_LIMIT; i++) {
@@ -194,6 +259,8 @@ int lw_query_outputs(struct lw_output_snapshot *result, int timeout_ms) {
             result->outputs[result->count++] = probe.entries[i].info;
         release(&probe.entries[i]);
     }
+    if (probe.xdg_output_manager)
+        zxdg_output_manager_v1_destroy(probe.xdg_output_manager);
     wl_registry_destroy(probe.registry);
     wl_display_flush(probe.display);
     wl_display_disconnect(probe.display);

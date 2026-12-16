@@ -2390,6 +2390,7 @@ mod tests {
             integer_scale: 1,
             transform: 1,
             native_selectable: true,
+            ..Default::default()
         };
         let picked = select_next_for_output(
             &state,

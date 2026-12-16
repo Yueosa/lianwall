@@ -104,7 +104,7 @@ pub struct OutputProtocols {
     pub fractional_scale: bool,
     pub presentation_time: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OutputInfo {
     pub registry_id: u32,
     pub name: Option<String>,
@@ -115,6 +115,14 @@ pub struct OutputInfo {
     pub integer_scale: i32,
     pub transform: i32,
     pub native_selectable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_height: Option<i32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputSnapshot {

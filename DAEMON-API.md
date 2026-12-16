@@ -1308,7 +1308,8 @@ CLI流结束仍以非零退出码报告，不静默假装持续同步。取消�
 | error | 无会话、连接超时/断开或未编译支持等原因；成功为null |
 
 每个输出包含registry_id（仅当前连接有效，不持久化）、name、description、
-width/height（当前模式像素尺寸）、refresh_millihz（毫赫兹）、integer_scale、transform及native_selectable。
+width/height（当前模式像素尺寸）、refresh_millihz（毫赫兹）、integer_scale、transform、native_selectable，
+以及可选的合成器逻辑几何字段 `x`、`y`、`logical_width`、`logical_height`（优先来自 `zxdg_output_v1`，`x`/`y` 无 xdg-output 时回退到 `wl_output::geometry`，用于多屏 GUI 还原真实桌面摆放）。
 未知名称/模式/刷新率以null表示；超过当前原生名称上限的名称也为null。
 integer_scale来自wl_output，不能据此推导分数缩放后的逻辑尺寸。
 native_selectable仅表示发现所需协议且名称可用于原生单输出选择，**不是GPU/驱动/实际播放验收**。

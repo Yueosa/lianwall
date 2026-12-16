@@ -44,6 +44,10 @@ fn main() {
             "presentation",
             format!("{protocols}/stable/presentation-time/presentation-time.xml"),
         ),
+        (
+            "xdg-output",
+            format!("{protocols}/unstable/xdg-output/xdg-output-unstable-v1.xml"),
+        ),
     ] {
         let header = out.join(format!("{name}-client.h"));
         let code = out.join(format!("{name}-protocol.c"));
