@@ -2,6 +2,13 @@
 
 所有版本的变更记录。
 
+## [7.0.0](changelogs/CHANGELOG-7.0.0.md) — 2026-12-16
+
+- 内置渲染引擎全面重构为 Output-First 多屏架构：每台显示器独立控制壁纸、模式、历史、轮换节奏与状态持久化，支持横竖屏混合拓扑。
+- `GetOutputs` 接入 `zxdg_output_v1` 逻辑坐标与尺寸；新增单屏/批量 Socket 命令、`output_changed` 事件、`[multi_output]` 配置覆盖及 CLI `--output` / `--all` 支持。
+- Hooks 支持 `output` 作用域（默认仅主屏，兼容既有 matugen 联动脚本）与 `LIANWALL_OUTPUT` 环境变量；显存保护覆盖全部活跃屏幕。
+- 配套 `lianwall-gui 3.0.0`；详细变更与升级说明见完整日志。
+
 ## [6.0.4](changelogs/CHANGELOG-6.0.4.md) — 2026-12-15
 
 修复登录初期 Wayland 初始化超时后必须重启 daemon 的问题。启动播放最多延迟重试三次，手动选择优先；后续图片和视频请求可自动回收并重建退出的原生播放线程。
@@ -29,6 +36,7 @@
 
 | 版本 | 日期 | 主要变化 |
 |------|------|----------|
+| [7.0.0](changelogs/CHANGELOG-7.0.0.md) | 2026-12-16 | Output-First 原生多屏架构、逻辑几何发现、多屏 Hooks 与 CLI |
 | [6.0.4](changelogs/CHANGELOG-6.0.4.md) | 2026-12-15 | 启动恢复与引擎重建 |
 | [6.0.3](changelogs/CHANGELOG-6.0.3.md) | 2026-11-29 | 大图播放与错误诊断 |
 | [6.0.2](changelogs/CHANGELOG-6.0.2.md) | 2026-11-28 | 手动播放与启动恢复 |

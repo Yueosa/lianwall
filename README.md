@@ -4,7 +4,7 @@
 
 智能动态壁纸管理器 - 基于黄金角算法的壁纸轮换系统
 
-[![Version](https://img.shields.io/badge/version-6.0.4-blue.svg)](https://github.com/Yueosa/lianwall/releases)
+[![Version](https://img.shields.io/badge/version-7.0.0-blue.svg)](https://github.com/Yueosa/lianwall/releases)
 [![License](https://img.shields.io/badge/license-LianWall-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Wayland-blueviolet.svg)](https://wayland.freedesktop.org/)
 
@@ -12,7 +12,7 @@
 
 awww/mpvpaper 需要合成器提供相应协议；不再承诺“全 Wayland / Linux / BSD 可用”。
 其他合成器、发行版和显卡组合属于未经验证环境，欢迎反馈，但不承诺逐个平台适配。
-6.0.4 默认包含内置图片/视频引擎；awww/mpvpaper为可选后端。请配套GUI2.0.3，升级与兼容性见[发行说明](changelogs/CHANGELOG-6.0.4.md)。
+7.0.0 内置引擎升级为原生多屏架构（每台显示器独立控制壁纸、模式与轮换）；awww/mpvpaper 仍为可选外部后端。请配套 GUI 3.0.0，升级与兼容性见[发行说明](changelogs/CHANGELOG-7.0.0.md)。
 
 | 文档 | 说明 |
 |------|------|
@@ -532,7 +532,7 @@ LianWall License — 详见 [LICENSE](LICENSE) 文件
 
 ### 外部引擎边界
 
-请配套使用GUI2.0.3与daemon6.0.4。awww 与 awww-daemon 必须成对存在于 PATH；检测不再依赖 `which`。
+请配套使用 GUI 3.0.0 与 daemon 7.0.0。awww 与 awww-daemon 必须成对存在于 PATH；检测不再依赖 `which`。
 现代 awww 使用本 daemon 独占命名空间（需支持 `--namespace`），不再按进程名全局 pkill。
 legacy swww 仍可检测回退，但共享端点已有外部 daemon 时明确拒绝接管；使用前请自行停止它。
 其他壁纸程序可能遮挡本程序表面，调试时请先排除同屏竞争。
@@ -547,26 +547,27 @@ mpvpaper 以前台进程运行，请勿透传 `--fork/-f`。每个 `mpv_args` �
 
 调试本程序的图片后端时，使用 `awww query --namespace lianwall-<daemon进程PID>`；不带 namespace 的 query 查询的是外部默认实例。运行状态优先使用 `lianwall --json status`。
 
-### 6.0 内置引擎与首次配置
+### 7.0 原生多屏内置引擎
 
-正式构建默认包含native-image（图片与视频）。旧配置保留原有awww/mpvpaper选择；新建配置使用native与decode=auto。首次运行在GUI引擎页分别选择图片和视频的明确单个输出，或：
+正式构建默认包含 `native-image`（图片与视频）与 Output-First 多屏管理器。旧配置保留原有 `awww`/`mpvpaper` 选择；新建配置默认使用 `native` 与 `decode = "auto"`。原生后端自动管理所有活跃 Wayland 显示器，每台显示器拥有独立的壁纸、模式、播放历史与轮换定时器：
 
 ```bash
-lianwall outputs
-lianwall config set video_engine.display HDMI-A-1
-lianwall config set image_engine.outputs HDMI-A-1
-lianwall next
+lianwall outputs                           # 查看已发现显示器与逻辑拓扑坐标
+lianwall next --output HDMI-A-1            # 仅切换指定副屏壁纸
+lianwall next --all                        # 所有屏幕同时切换下一张
+lianwall mode image --output HDMI-A-1      # 单独将副屏切为静态图片
+lianwall config set multi_output.primary DP-1
 ```
 
-请将HDMI-A-1替换为本机输出名。内置引擎不接受空值、*或逗号分隔多输出；未配置时daemon仍可连接，但应用壁纸会报告配置错误。旧版升级需先停止旧daemon，不能只换GUI。
+也可通过 `[multi_output.outputs.<NAME>]` 或 GUI 3.0.0 的「桌面」页面为单屏配置 `fit`、`decode`、`mode` 与独立轮换间隔。旧版升级请先停止旧 `lianwalld` 再启动新版，不要仅替换 GUI。
 
-支持静音循环、软件/Vulkan解码、图片与视频交叉淡化。auto仅在首帧准备失败时回退软件；实际解码/错误/输出通过`lianwall engine --json`或GUI查看。外部参数只作用于对应外部后端。
+支持静音循环、软件/Vulkan 硬件解码、图片与视频交叉淡化。`auto` 仅在首帧准备失败时回退软件；实际解码、统计、错误与各屏状态可通过 `lianwall engine --json`、`lianwall output <NAME>` 或 GUI 诊断页查看。外部参数只作用于对应外部后端。
 
-已验证作者本机Hyprland/NVIDIA、单输出SDR，不承诺所有Wayland合成器。多输出、HDR、音频不在内置后端本版支持范围。其他环境可自行选择外部后端，但不代表已验证兼容。
+已验证作者本机 Hyprland/NVIDIA 多输出（含横竖屏混排）SDR，不承诺所有 Wayland 合成器；HDR 与音频不在内置后端本版支持范围。其他环境可自行选择外部后端，但不代表已验证兼容。
 
-源码构建需要C编译器、pkg-config、wayland-scanner、wayland-protocols与Wayland/Vulkan/libplacebo/FFmpeg/lcms2开发文件。正式`./build.sh`输出`build/6.0.4/`；非系统Vulkan头文件可用`VULKAN_HEADERS=/path/to/include`。`LIANWALL_NATIVE_IMAGE=0 ./build.sh`生成外部专用包，配置需选择awww/mpvpaper。
+源码构建需要 C 编译器、pkg-config、wayland-scanner、wayland-protocols 与 Wayland/Vulkan/libplacebo/FFmpeg/lcms2 开发文件。正式 `./build.sh` 输出 `build/7.0.0/`；非系统 Vulkan 头文件可用 `VULKAN_HEADERS=/path/to/include`。`LIANWALL_NATIVE_IMAGE=0 ./build.sh` 生成外部专用包，配置需选择 `awww`/`mpvpaper`。
 
-当前x86_64发行二进制要求GLIBC≥2.39、libplacebo.so.387、FFmpeg9（avformat/avcodec63、avutil61、swscale10）以及Vulkan loader、Wayland、lcms2。其他ABI请源码构建。详细升级规则与测试范围见[6.0.4日志](changelogs/CHANGELOG-6.0.4.md)。
+当前 x86_64 发行二进制要求 GLIBC ≥ 2.39、`libplacebo.so.387`、FFmpeg 9（`avformat`/`avcodec` 63、`avutil` 61、`swscale` 10）以及 Vulkan loader、Wayland、lcms2。其他 ABI 请源码构建。详细升级规则与测试范围见 [7.0.0 日志](changelogs/CHANGELOG-7.0.0.md)。
 
 内置图片引擎支持解码最高 64 Mi 像素的 JPEG 和 PNG，大图按比例缩小再上传。切换失败时，CLI 和 GUI 会收到失败目标的路径与原因；可用 `lianwall engine` 查看最近的原生引擎错误，或用 `lianwall logs` 查询服务记录。
 
